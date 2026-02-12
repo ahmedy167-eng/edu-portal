@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Users, BookOpen, CheckSquare, Clock, Plus, AlertTriangle } from 'lucide-react';
 import { TeacherMessagesDropdown } from '@/components/layout/TeacherMessagesDropdown';
+import { Clock as ClockComponent } from '@/components/Clock';
 import { format, isToday, isPast, isThisWeek, parseISO } from 'date-fns';
 import { Link } from 'react-router-dom';
 
@@ -162,20 +163,23 @@ export default function Dashboard() {
       <div className="p-6 space-y-6">
         {/* Header */}
         <div className="flex items-center justify-between animate-in">
-          <div>
+          <div className="flex-1">
             <h1 className="text-2xl font-bold text-foreground">Dashboard</h1>
             <p className="text-muted-foreground">
               Welcome back{teacherName ? `, ${teacherName}` : ''}! Here's your overview.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <TeacherMessagesDropdown />
-            <Link to="/tasks">
-              <Button>
-                <Plus className="mr-2 h-4 w-4" />
-                New Task
-              </Button>
-            </Link>
+          <div className="flex items-center gap-4">
+            <ClockComponent />
+            <div className="flex items-center gap-2">
+              <TeacherMessagesDropdown />
+              <Link to="/tasks">
+                <Button>
+                  <Plus className="mr-2 h-4 w-4" />
+                  New Task
+                </Button>
+              </Link>
+            </div>
           </div>
         </div>
 

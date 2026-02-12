@@ -7,6 +7,7 @@ import { AuthProvider } from "@/hooks/useAuth";
 import { PermissionsProvider } from "@/hooks/usePermissions";
 import { StudentAuthProvider } from "@/hooks/useStudentAuth";
 import { ThemeProvider } from "@/components/ThemeProvider";
+import { Clock } from "@/components/Clock";
 
 // Lazy load all route components for code splitting
 const Index = lazy(() => import("./pages/Index"));
@@ -42,6 +43,8 @@ const PageLoader = () => (
   </div>
 );
 
+// Always show the clock at the top-center for all pages (including login)
+
 function App() {
   return (
     <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
@@ -53,6 +56,7 @@ function App() {
               <BrowserRouter>
                 <PermissionsProvider>
                   <Suspense fallback={<PageLoader />}>
+                    {/* Clock removed from global top-center placement per request */}
                     <Routes>
                       <Route path="/" element={<Index />} />
                       <Route path="/auth" element={<Auth />} />
