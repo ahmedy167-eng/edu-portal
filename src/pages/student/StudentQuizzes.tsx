@@ -16,6 +16,7 @@ interface Quiz {
   title: string;
   description: string | null;
   is_active: boolean;
+  duration_minutes: number | null;
 }
 
 interface QuizQuestion {
@@ -51,7 +52,7 @@ interface QuizSubmission {
    explanation: string | null;
  }
  
- interface QuizResultsData {
+interface QuizResultsData {
    complete: boolean;
    totalQuestions: number;
    correctCount?: number;
@@ -61,6 +62,13 @@ interface QuizSubmission {
    results?: QuizResult[];
    message?: string;
  }
+
+const QUIZ_DURATION_MARKER = '|||DURATION:';
+
+const cleanQuizDescription = (description: string | null) => {
+  if (!description) return '';
+  return description.split(QUIZ_DURATION_MARKER)[0].trim();
+};
  
 const StudentQuizzes = () => {
   const { student } = useStudentAuth();
@@ -74,11 +82,52 @@ const StudentQuizzes = () => {
   const [submitting, setSubmitting] = useState(false);
    const [showResults, setShowResults] = useState(false);
    const [quizResults, setQuizResults] = useState<QuizResultsData | null>(null);
-   const [loadingResults, setLoadingResults] = useState(false);
+  const [loadingResults, setLoadingResults] = useState(false);
+  const [timeRemaining, setTimeRemaining] = useState<number>(0);
+  const [timerActive, setTimerActive] = useState(false);
+
+  const shuffleArray = <T,>(items: T[]) => {
+    const nextItems = [...items];
+    for (let index = nextItems.length - 1; index > 0; index -= 1) {
+      const swapIndex = Math.floor(Math.random() * (index + 1));
+      [nextItems[index], nextItems[swapIndex]] = [nextItems[swapIndex], nextItems[index]];
+    }
+    return nextItems;
+  };
 
   useEffect(() => {
     fetchQuizzes();
   }, [student]);
+
+  const getQuizDurationMinutes = (quiz: Quiz) => {
+    if (quiz.description && quiz.description.includes(QUIZ_DURATION_MARKER)) {
+      const parts = quiz.description.split(QUIZ_DURATION_MARKER);
+      return parseInt(parts[1], 10) || 30;
+    }
+
+    return quiz.duration_minutes || 30;
+  };
+
+  // Timer effect
+  useEffect(() => {
+    if (!timerActive || timeRemaining <= 0) {
+      setTimerActive(false);
+      return;
+    }
+
+    const interval = setInterval(() => {
+      setTimeRemaining(prev => {
+        if (prev <= 1) {
+          setTimerActive(false);
+          toast.error('Time is up!');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [timerActive, timeRemaining]);
 
   const fetchQuizzes = async () => {
     if (!student?.section_id) {
@@ -109,22 +158,30 @@ const StudentQuizzes = () => {
       return;
     }
 
-    setQuestions(questionsData || []);
+    setQuestions(shuffleArray(questionsData || []));
 
     // Fetch existing submissions
     if (student) {
       const { data: submissionsData } = await getData<QuizSubmission[]>('quiz_submissions');
 
       const submissionsMap: Record<string, QuizSubmission> = {};
+      const answersMap: Record<string, string> = {};
       const questionIds = new Set((questionsData || []).map(q => q.id));
       submissionsData?.forEach(sub => {
         if (questionIds.has(sub.question_id)) {
           submissionsMap[sub.question_id] = sub;
+          answersMap[sub.question_id] = sub.selected_answer;
         }
       });
       setSubmissions(submissionsMap);
+      setCurrentAnswers(answersMap);
     }
 
+    const durationMinutes = getQuizDurationMinutes(quiz);
+
+    // Initialize and start timer
+    setTimeRemaining(durationMinutes * 60);
+    setTimerActive(true);
     setLoading(false);
   };
 
@@ -132,34 +189,49 @@ const StudentQuizzes = () => {
     setCurrentAnswers(prev => ({ ...prev, [questionId]: answer }));
   };
 
-  const handleSubmitAnswer = async (question: QuizQuestion) => {
-    if (!student || !currentAnswers[question.id]) {
-      toast.error('Please select an answer');
+  const handleSubmitQuiz = async () => {
+    if (!student || !selectedQuiz) return;
+
+    const unansweredQuestions = questions.filter((question) => !currentAnswers[question.id]);
+    if (unansweredQuestions.length > 0) {
+      toast.error('Please answer all questions before submitting the quiz');
+      return;
+    }
+
+    const pendingQuestions = questions.filter((question) => !submissions[question.id]);
+    if (pendingQuestions.length === 0) {
+      await handleViewResults();
       return;
     }
 
     setSubmitting(true);
 
-    // Note: correct_answer is not exposed to client anymore for security
-    // The server will validate and return whether it's correct
-    const { data, error } = await performAction<QuizSubmission>('submit_quiz', {
-      questionId: question.id,
-      selectedAnswer: currentAnswers[question.id],
-      isCorrect: false, // Server will validate this
-    });
+    try {
+      const nextSubmissions: Record<string, QuizSubmission> = { ...submissions };
 
-    if (error) {
-      toast.error('Failed to submit answer');
-    } else if (data) {
-      setSubmissions(prev => ({ ...prev, [question.id]: data }));
-      if (data.is_correct) {
-        toast.success('Correct answer! 🎉');
-      } else {
-        toast.error('Incorrect answer');
+      for (const question of pendingQuestions) {
+        const { data, error } = await performAction<QuizSubmission>('submit_quiz', {
+          questionId: question.id,
+          selectedAnswer: currentAnswers[question.id],
+          isCorrect: false,
+        });
+
+        if (error || !data) {
+          throw error || new Error('Failed to submit quiz');
+        }
+
+        nextSubmissions[question.id] = data;
       }
-    }
 
-    setSubmitting(false);
+      setSubmissions(nextSubmissions);
+      toast.success('Quiz submitted successfully');
+      await handleViewResults();
+    } catch (error) {
+      console.error('Error submitting quiz:', error);
+      toast.error('Failed to submit quiz');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const goBack = () => {
@@ -169,10 +241,14 @@ const StudentQuizzes = () => {
     setCurrentAnswers({});
      setShowResults(false);
      setQuizResults(null);
+     setTimerActive(false);
+     setTimeRemaining(0);
   };
  
-   // Check if all questions are answered
-   const allQuestionsAnswered = questions.length > 0 && questions.every(q => !!submissions[q.id]);
+  // Check if all questions are answered locally and whether the full quiz is already submitted
+  const answeredQuestionsCount = questions.filter((question) => !!currentAnswers[question.id]).length;
+  const allQuestionsAnswered = questions.length > 0 && questions.every(q => !!currentAnswers[q.id]);
+  const quizAlreadySubmitted = questions.length > 0 && questions.every(q => !!submissions[q.id]);
  
    const handleViewResults = async () => {
      if (!selectedQuiz) return;
@@ -203,6 +279,30 @@ const StudentQuizzes = () => {
        case 'D': return question.option_d;
        default: return '';
      }
+   };
+
+   const formatTime = (seconds: number): string => {
+     const hours = Math.floor(seconds / 3600);
+     const minutes = Math.floor((seconds % 3600) / 60);
+     const secs = seconds % 60;
+     
+     if (hours > 0) {
+       return `${hours}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+     }
+     return `${minutes}:${secs.toString().padStart(2, '0')}`;
+   };
+
+   const getTimerColor = () => {
+     if (!selectedQuiz) return 'text-green-500';
+     
+     const durationMinutes = getQuizDurationMinutes(selectedQuiz);
+     
+     const totalSeconds = durationMinutes * 60;
+     const percentage = (timeRemaining / totalSeconds) * 100;
+     
+     if (percentage <= 25) return 'text-red-500';
+     if (percentage <= 50) return 'text-yellow-500';
+     return 'text-green-500';
    };
 
   if (loading && !selectedQuiz) {
@@ -363,10 +463,31 @@ const StudentQuizzes = () => {
 
           <div className="mb-6">
             <h1 className="text-2xl font-bold text-foreground">{selectedQuiz.title}</h1>
-            {selectedQuiz.description && (
-              <p className="text-muted-foreground mt-1">{selectedQuiz.description}</p>
+            {cleanQuizDescription(selectedQuiz.description) && (
+              <p className="text-muted-foreground mt-1">{cleanQuizDescription(selectedQuiz.description)}</p>
             )}
           </div>
+
+          {/* Timer Card */}
+          {timerActive && (
+            <Card className="mb-6 bg-gradient-to-r from-blue-50 to-indigo-50 dark:from-blue-950/30 dark:to-indigo-950/30 border-blue-200 dark:border-blue-800">
+              <CardContent className="pt-6">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <div className={`text-3xl font-bold ${getTimerColor()}`}>
+                      {formatTime(timeRemaining)}
+                    </div>
+                    <div className="text-sm text-muted-foreground">
+                      <p>Time Remaining</p>
+                    </div>
+                  </div>
+                  <div className="text-right text-sm text-muted-foreground">
+                    <p>Total: {formatTime(getQuizDurationMinutes(selectedQuiz) * 60)}</p>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          )}
 
           {loading ? (
             <div className="flex items-center justify-center h-64">
@@ -381,13 +502,12 @@ const StudentQuizzes = () => {
             </Card>
           ) : (
             <div className="space-y-6">
-               {/* Done Button - Shows when all questions are answered */}
-               {allQuestionsAnswered && (
+               {quizAlreadySubmitted && (
                  <Card className="border-primary/50 bg-primary/5">
                    <CardContent className="flex flex-col items-center justify-center py-6">
-                     <CheckCircle className="h-8 w-8 text-primary mb-2" />
-                     <p className="text-lg font-semibold mb-1">All questions answered!</p>
-                     <p className="text-sm text-muted-foreground mb-4">Click below to see your results</p>
+                     <CheckCircle className="mb-2 h-8 w-8 text-primary" />
+                     <p className="mb-1 text-lg font-semibold">Quiz already submitted</p>
+                     <p className="mb-4 text-sm text-muted-foreground">Your answers are locked. Open the results whenever you are ready.</p>
                      <Button onClick={handleViewResults} disabled={loadingResults} size="lg">
                        {loadingResults ? (
                          <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Loading Results...</>
@@ -430,9 +550,9 @@ const StudentQuizzes = () => {
                       <p className="font-medium">{question.question_text}</p>
 
                       <RadioGroup
-                        value={hasSubmitted ? submission.selected_answer : currentAnswers[question.id] || ''}
+                        value={currentAnswers[question.id] || submission?.selected_answer || ''}
                         onValueChange={(value) => handleAnswerChange(question.id, value)}
-                        disabled={hasSubmitted}
+                        disabled={quizAlreadySubmitted}
                       >
                         {[
                           { value: 'A', label: question.option_a },
@@ -449,22 +569,43 @@ const StudentQuizzes = () => {
                         ))}
                       </RadioGroup>
 
-                      {!hasSubmitted && (
-                        <Button 
-                          onClick={() => handleSubmitAnswer(question)}
-                          disabled={submitting || !currentAnswers[question.id]}
-                        >
-                          {submitting ? (
-                            <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Submitting...</>
-                          ) : (
-                            'Submit Answer'
-                          )}
-                        </Button>
+                      {!quizAlreadySubmitted && (
+                        <p className="text-sm text-muted-foreground">
+                          Choose an answer here. Your final submission happens once at the end of the quiz.
+                        </p>
                       )}
                     </CardContent>
                   </Card>
                 );
               })}
+
+              {!quizAlreadySubmitted && (
+                <Card className="border-primary/50 bg-primary/5 shadow-sm">
+                  <CardContent className="flex flex-col gap-4 py-6 md:flex-row md:items-center md:justify-between">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <Trophy className="h-5 w-5 text-primary" />
+                        <p className="text-lg font-semibold">Final Quiz Submission</p>
+                      </div>
+                      <p className="text-sm text-muted-foreground">
+                        Answer all questions, then submit once to grade the full quiz and generate your score.
+                      </p>
+                      <p className="text-sm font-medium text-foreground">
+                        {answeredQuestionsCount} of {questions.length} questions answered
+                      </p>
+                    </div>
+                    <Button onClick={handleSubmitQuiz} disabled={submitting || !allQuestionsAnswered} size="lg" className="min-w-[220px]">
+                      {submitting ? (
+                        <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Submitting Quiz...</>
+                      ) : allQuestionsAnswered ? (
+                        <><Trophy className="mr-2 h-4 w-4" /> Submit Quiz</>
+                      ) : (
+                        <>Answer All Questions First</>
+                      )}
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
             </div>
           )}
         </div>
@@ -495,8 +636,8 @@ const StudentQuizzes = () => {
               <Card key={quiz.id} className="cursor-pointer hover:border-primary/50 transition-colors" onClick={() => fetchQuizDetails(quiz)}>
                 <CardHeader>
                   <CardTitle className="text-lg">{quiz.title}</CardTitle>
-                  {quiz.description && (
-                    <CardDescription>{quiz.description}</CardDescription>
+                  {cleanQuizDescription(quiz.description) && (
+                    <CardDescription>{cleanQuizDescription(quiz.description)}</CardDescription>
                   )}
                 </CardHeader>
                 <CardContent>

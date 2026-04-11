@@ -7,6 +7,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { GraduationCap, ArrowLeft, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
+import { logLoginSuccess, logLoginFailure } from '@/lib/auditLogger';
 
 const StudentLogin = () => {
   const [name, setName] = useState('');
@@ -30,8 +31,12 @@ const StudentLogin = () => {
     setIsLoading(false);
 
     if (error) {
+      // Log failed login attempt
+      await logLoginFailure(studentId, error.message || 'Student login failed');
       toast.error(error.message);
     } else {
+      // Log successful login
+      await logLoginSuccess(studentId, studentId);
       toast.success('Welcome back!');
       navigate('/student-portal');
     }

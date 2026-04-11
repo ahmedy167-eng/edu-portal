@@ -19,6 +19,20 @@ import { toast } from 'sonner';
 import { format, differenceInDays } from 'date-fns';
 import { cn } from '@/lib/utils';
 import { sanitizeHtml } from '@/lib/sanitize';
+import { InlineEditor } from '@/components/feedback/InlineEditor';
+import { FeedbackPanel } from '@/components/feedback/FeedbackPanel';
+import {
+  loadInlineFeedbackBySubmissionIds,
+  saveInlineFeedbackForSubmission,
+} from '@/integrations/firebase/caInlineFeedback';
+import {
+  EssayAnnotation,
+  SentenceSegment,
+  annotationTypeMap,
+  annotationTypeOptions,
+  parseAnnotationTypes,
+  splitEssayIntoSentences,
+} from '@/components/feedback/feedback-config';
 
 // Helper function to get a signed URL for private bucket files
 const getSignedPdfUrl = async (filePath: string): Promise<string | null> => {
@@ -60,6 +74,7 @@ interface CASubmission {
   stage: string;
   content: string | null;
   feedback: string | null;
+  inline_annotations?: EssayAnnotation[] | null;
   submitted_at: string;
   students?: {
     id: string;
@@ -73,6 +88,28 @@ interface Student {
   full_name: string;
   student_id: string;
 }
+
+interface SentenceFeedbackDraft {
+  submissionId: string;
+  sentenceId: string;
+  text: string;
+  start: number;
+  end: number;
+  abbreviations: string[];
+  comment: string;
+  annotationId: string | null;
+}
+
+const getSubmissionPlainText = (content: string) => {
+  const sanitized = sanitizeHtml(content)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h1|h2|h3|h4|h5|h6)>/gi, '\n');
+
+  const parser = new DOMParser();
+  return (parser.parseFromString(sanitized, 'text/html').body.textContent || '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+};
 
 const stages = [
   { value: 'ideas', label: 'Ideas & Description' },
@@ -108,15 +145,54 @@ const CAProjects = () => {
   // Feedback states
   const [selectedSubmission, setSelectedSubmission] = useState<CASubmission | null>(null);
   const [feedbackText, setFeedbackText] = useState('');
+  const [annotationsBySubmission, setAnnotationsBySubmission] = useState<Record<string, EssayAnnotation[]>>({});
+  const [savingAnnotationsFor, setSavingAnnotationsFor] = useState<string | null>(null);
+  const [selectedSentenceId, setSelectedSentenceId] = useState<string | null>(null);
+  const [selectedSentence, setSelectedSentence] = useState<SentenceSegment | null>(null);
+  const [selectedCodes, setSelectedCodes] = useState<string[]>([]);
+  const [comment, setComment] = useState('');
+  const [previousSentenceId, setPreviousSentenceId] = useState<string | null>(null);
+  const [sentenceDraftsBySubmission, setSentenceDraftsBySubmission] = useState<
+    Record<string, Record<string, SentenceFeedbackDraft>>
+  >({});
+  const [pendingSelection, setPendingSelection] = useState<{
+    submissionId: string;
+    text: string;
+    start: number;
+    end: number;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [pendingAnnotationTypes, setPendingAnnotationTypes] = useState<string[]>([]);
+  const [pendingAnnotationComment, setPendingAnnotationComment] = useState('');
+  const [pendingEditingAnnotationId, setPendingEditingAnnotationId] = useState<string | null>(null);
+  const [annotationComposerOpen, setAnnotationComposerOpen] = useState(false);
+  const [annotationComposerSubmission, setAnnotationComposerSubmission] = useState<CASubmission | null>(null);
+  const [editingAnnotation, setEditingAnnotation] = useState<{ submissionId: string; annotation: EssayAnnotation } | null>(null);
+  const [editingAnnotationTypes, setEditingAnnotationTypes] = useState<string[]>([annotationTypeOptions[0].value]);
+  const [editingAnnotationComment, setEditingAnnotationComment] = useState('');
 
   // Progress dialog states
   const [progressDialogOpen, setProgressDialogOpen] = useState(false);
   const [studentSearch, setStudentSearch] = useState('');
   const [selectedStudentProgress, setSelectedStudentProgress] = useState<Student | null>(null);
+  const essayRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
     fetchData();
   }, [user]);
+
+  useEffect(() => {
+    const clearPendingSelection = () => {
+      const selection = window.getSelection();
+      if ((!selection || selection.isCollapsed) && !annotationComposerOpen) {
+        resetPendingSelection();
+      }
+    };
+
+    document.addEventListener('selectionchange', clearPendingSelection);
+    return () => document.removeEventListener('selectionchange', clearPendingSelection);
+  }, [annotationComposerOpen]);
 
   const fetchData = async () => {
     if (!user) return;
@@ -154,6 +230,20 @@ const CAProjects = () => {
       toast.error('Failed to load submissions');
     } else {
       setSubmissions(data || []);
+
+      const firebaseAnnotations = await loadInlineFeedbackBySubmissionIds((data || []).map((submission) => submission.id));
+      const annotationsMap = Object.fromEntries(
+        (data || []).map((submission) => {
+          const supabaseAnnotations = Array.isArray(submission.inline_annotations) ? submission.inline_annotations : [];
+          const firebaseSubmissionAnnotations = firebaseAnnotations[submission.id];
+          const annotations =
+            Array.isArray(firebaseSubmissionAnnotations) && firebaseSubmissionAnnotations.length > 0
+              ? firebaseSubmissionAnnotations
+              : supabaseAnnotations;
+          return [submission.id, annotations] as const;
+        }),
+      );
+      setAnnotationsBySubmission(annotationsMap);
     }
   };
 
@@ -312,6 +402,33 @@ const CAProjects = () => {
     }
   };
 
+  const saveInlineAnnotations = async (submissionId: string, annotationsOverride?: EssayAnnotation[]) => {
+    setSavingAnnotationsFor(submissionId);
+
+    const nextAnnotations = annotationsOverride ?? getSubmissionAnnotations(submissionId);
+
+    try {
+      await saveInlineFeedbackForSubmission(submissionId, nextAnnotations);
+    } catch (error) {
+      console.error('Failed to submit inline feedback', {
+        error,
+        code: (error as { code?: unknown })?.code,
+        message: (error as { message?: unknown })?.message,
+        name: (error as { name?: unknown })?.name,
+      });
+      toast.error('Failed to submit inline feedback');
+      setSavingAnnotationsFor(null);
+      return;
+    }
+
+    toast.success('Inline feedback submitted for the student');
+    if (selectedProject) {
+      fetchSubmissions(selectedProject.id);
+    }
+
+    setSavingAnnotationsFor(null);
+  };
+
   const resetForm = () => {
     setFormTitle('');
     setFormDescription('');
@@ -345,6 +462,1131 @@ const CAProjects = () => {
     setSelectedSubmission(submission);
     setFeedbackText(submission.feedback || '');
     setFeedbackDialogOpen(true);
+  };
+
+  const getSubmissionAnnotations = (submissionId: string) =>
+    [...(annotationsBySubmission[submissionId] || [])].sort((a, b) => a.start - b.start);
+
+  const getSentenceDrafts = (submissionId: string) => sentenceDraftsBySubmission[submissionId] || {};
+
+  const getSentenceDraft = (submissionId: string, sentenceId: string | null) =>
+    sentenceId ? getSentenceDrafts(submissionId)[sentenceId] || null : null;
+
+  const upsertSentenceDraft = (
+    submissionId: string,
+    sentenceId: string,
+    updater: (draft: SentenceFeedbackDraft) => SentenceFeedbackDraft,
+  ) => {
+    setSentenceDraftsBySubmission((prev) => {
+      const submissionDrafts = prev[submissionId] || {};
+      const currentDraft =
+        submissionDrafts[sentenceId] ||
+        ({
+          submissionId,
+          sentenceId,
+          text: '',
+          start: 0,
+          end: 0,
+          abbreviations: [],
+          comment: '',
+          annotationId: null,
+        } satisfies SentenceFeedbackDraft);
+
+      return {
+        ...prev,
+        [submissionId]: {
+          ...submissionDrafts,
+          [sentenceId]: updater(currentDraft),
+        },
+      };
+    });
+  };
+
+  const syncActiveSentenceUi = (draft: SentenceFeedbackDraft | null) => {
+    if (!draft) {
+      setSelectedSentence(null);
+      setSelectedSentenceId(null);
+      setSelectedCodes([]);
+      setComment('');
+      setPendingSelection(null);
+      setPendingAnnotationTypes([]);
+      setPendingAnnotationComment('');
+      setPendingEditingAnnotationId(null);
+      return;
+    }
+
+    setSelectedSentence({
+      id: draft.sentenceId,
+      text: draft.text,
+      start: draft.start,
+      end: draft.end,
+    });
+    setSelectedSentenceId(draft.sentenceId);
+    setSelectedCodes(draft.abbreviations);
+    setComment(draft.comment);
+    setPendingSelection({
+      submissionId: draft.submissionId,
+      text: draft.text,
+      start: draft.start,
+      end: draft.end,
+      top: 12,
+      left: 12,
+    });
+    setPendingAnnotationTypes(draft.abbreviations);
+    setPendingAnnotationComment(draft.comment);
+    setPendingEditingAnnotationId(draft.annotationId);
+  };
+
+  const getDraftAnnotationsForSubmission = (submissionId: string): EssayAnnotation[] =>
+    Object.values(getSentenceDrafts(submissionId))
+      .filter((draft) => draft.abbreviations.length > 0 && draft.comment.trim())
+      .map((draft) => ({
+        id: draft.annotationId || `sentence-${draft.sentenceId}`,
+        text: draft.text,
+        start: draft.start,
+        end: draft.end,
+        type: draft.abbreviations.join('|'),
+        comment: draft.comment.trim(),
+      }))
+      .sort((a, b) => a.start - b.start);
+
+  const getCurrentSentenceDraft = (submissionId: string) =>
+    getSentenceDraft(submissionId, selectedSentence?.id || selectedSentenceId);
+
+  const getDraftAnnotationForSubmission = (submissionId: string): EssayAnnotation | null => {
+    const currentDraft = getCurrentSentenceDraft(submissionId);
+
+    if (!currentDraft || !currentDraft.comment.trim() || currentDraft.abbreviations.length === 0) {
+      return null;
+    }
+
+    return {
+      id: currentDraft.annotationId || `sentence-${currentDraft.sentenceId}`,
+      text: currentDraft.text,
+      start: currentDraft.start,
+      end: currentDraft.end,
+      type: currentDraft.abbreviations.join('|'),
+      comment: currentDraft.comment.trim(),
+    };
+  };
+
+  const commitPendingDraftToSubmission = (submissionId: string) => {
+    const draftAnnotation = getDraftAnnotationForSubmission(submissionId);
+
+    if (!draftAnnotation) {
+      return false;
+    }
+
+    setAnnotationsBySubmission((prev) => {
+      const existing = prev[submissionId] || [];
+
+      if (pendingEditingAnnotationId) {
+        return {
+          ...prev,
+          [submissionId]: existing
+            .map((annotation) => (annotation.id === pendingEditingAnnotationId ? draftAnnotation : annotation))
+            .sort((a, b) => a.start - b.start),
+        };
+      }
+
+      const hasOverlap = existing.some(
+        (annotation) => draftAnnotation.start < annotation.end && draftAnnotation.end > annotation.start,
+      );
+
+      if (hasOverlap) {
+        return prev;
+      }
+
+      return {
+        ...prev,
+        [submissionId]: [...existing, draftAnnotation].sort((a, b) => a.start - b.start),
+      };
+    });
+
+    return true;
+  };
+
+  const getSubmissionAnnotationsForSubmit = (submissionId: string) => {
+    const merged = new Map(getSubmissionAnnotations(submissionId).map((annotation) => [annotation.id, annotation]));
+
+    getDraftAnnotationsForSubmission(submissionId).forEach((annotation) => {
+      merged.set(annotation.id, annotation);
+    });
+
+    return Array.from(merged.values()).sort((a, b) => a.start - b.start);
+  };
+
+  const canSubmitInlineFeedback = (submissionId: string) =>
+    getSubmissionAnnotations(submissionId).length > 0 || getDraftAnnotationsForSubmission(submissionId).length > 0;
+
+  const handleSubmitInlineFeedback = async (submissionId: string) => {
+    const nextAnnotations = getSubmissionAnnotationsForSubmit(submissionId);
+
+    console.log('Submitting:', {
+      sentence: selectedSentence,
+      codes: selectedCodes,
+      comment,
+    });
+
+    if (nextAnnotations.length === 0) {
+      toast.error('Add at least one inline annotation before submitting');
+      return;
+    }
+
+    setAnnotationsBySubmission((prev) => ({
+      ...prev,
+      [submissionId]: nextAnnotations,
+    }));
+
+    window.getSelection()?.removeAllRanges();
+    resetPendingSelection();
+
+    await saveInlineAnnotations(submissionId, nextAnnotations);
+  };
+
+  const getFeedbackSummary = (submissionId: string) => {
+    const counts = new Map<string, number>();
+
+    getSubmissionAnnotationsForSubmit(submissionId).forEach((annotation) => {
+      parseAnnotationTypes(annotation.type).forEach((type) => {
+        counts.set(type, (counts.get(type) || 0) + 1);
+      });
+    });
+
+    return Array.from(counts.entries())
+      .map(([type, count]) => ({ type, count }))
+      .sort((a, b) => b.count - a.count);
+  };
+
+  const getComposerStep = () => {
+    let step = 0;
+    if (selectedSentence?.text) step += 1;
+    if (selectedCodes.length > 0) step += 1;
+    if (comment.trim()) step += 1;
+    return step;
+  };
+
+  const getComposerPreviewAnnotation = (): EssayAnnotation | null => {
+    if (!annotationComposerSubmission || !selectedSentence || selectedCodes.length === 0 || !comment.trim()) {
+      return null;
+    }
+
+    return {
+      id: selectedSentenceId ? `sentence-${selectedSentenceId}` : `sentence-${selectedSentence.id}`,
+      text: selectedSentence.text,
+      start: selectedSentence.start,
+      end: selectedSentence.end,
+      type: selectedCodes.join('|'),
+      comment: comment.trim(),
+    };
+  };
+
+  const suggestCorrection = () => {
+    if (!annotationComposerSubmission) {
+      return;
+    }
+
+    const currentDraft = getCurrentSentenceDraft(annotationComposerSubmission.id);
+    if (!currentDraft || !selectedSentence) {
+      toast.error('Select a sentence first to generate a suggestion');
+      return;
+    }
+
+    const labels = selectedCodes.map((type) => annotationTypeMap[type] || type).join(', ');
+    const suggestion = `Suggested correction for "${selectedSentence.text}": revise this sentence to fix ${labels.toLowerCase()} and make the meaning clearer.`;
+
+    const nextComment = comment.trim() ? `${comment.trim()}\n\n${suggestion}` : suggestion;
+    upsertSentenceDraft(annotationComposerSubmission.id, currentDraft.sentenceId, (draft) => ({
+      ...draft,
+      comment: nextComment,
+    }));
+    setComment(nextComment);
+    setPendingAnnotationComment(nextComment);
+  };
+
+  const resetPendingSelection = (preserveTypes = false) => {
+    setSelectedSentenceId(null);
+    setSelectedSentence(null);
+    setPendingSelection(null);
+    if (!preserveTypes) {
+      setSelectedCodes([]);
+      setPendingAnnotationTypes([]);
+    }
+    setComment('');
+    setPendingAnnotationComment('');
+    setPendingEditingAnnotationId(null);
+  };
+
+  const clearSelectionDraft = () => {
+    resetPendingSelection();
+    setAnnotationComposerOpen(false);
+    setAnnotationComposerSubmission(null);
+    setPreviousSentenceId(null);
+  };
+
+  const getSelectionOffsets = (container: HTMLElement, range: Range) => {
+    const preSelectionRange = range.cloneRange();
+    preSelectionRange.selectNodeContents(container);
+    preSelectionRange.setEnd(range.startContainer, range.startOffset);
+    const start = preSelectionRange.toString().length;
+    const text = range.toString();
+
+    return {
+      start,
+      end: start + text.length,
+      text,
+    };
+  };
+
+  const setPendingSelectionFromRange = (submissionId: string, range: Range) => {
+    const container = essayRefs.current[submissionId];
+
+    if (!container || !container.contains(range.commonAncestorContainer)) {
+      resetPendingSelection();
+      return false;
+    }
+
+    const { start, end, text } = getSelectionOffsets(container, range);
+    const normalizedText = text.replace(/\s+/g, ' ').trim();
+
+    if (!normalizedText || start === end) {
+      resetPendingSelection();
+      return false;
+    }
+
+    const hasOverlap = getSubmissionAnnotations(submissionId).some(
+      (annotation) => start < annotation.end && end > annotation.start,
+    );
+
+    if (hasOverlap) {
+      toast.error('Annotations cannot overlap');
+      return false;
+    }
+
+    const rect = range.getBoundingClientRect();
+    setPendingSelection({
+      submissionId,
+      text: normalizedText,
+      start,
+      end,
+      top: Math.max(rect.top - 12, 12),
+      left: Math.min(rect.left + rect.width / 2, window.innerWidth - 220),
+    });
+
+    return true;
+  };
+
+  const setPendingSelectionFromSentence = (submissionId: string, sentence: SentenceSegment) => {
+    const hasOverlap = getSubmissionAnnotations(submissionId).some((annotation) => {
+      if (pendingEditingAnnotationId && annotation.id === pendingEditingAnnotationId) {
+        return false;
+      }
+
+      return sentence.start < annotation.end && sentence.end > annotation.start;
+    });
+
+    if (hasOverlap) {
+      toast.error('Annotations cannot overlap');
+      return false;
+    }
+
+    setPendingSelection({
+      submissionId,
+      text: sentence.text,
+      start: sentence.start,
+      end: sentence.end,
+      top: 12,
+      left: 12,
+    });
+
+    return true;
+  };
+
+  const getWordRangeFromPoint = (submissionId: string, clientX: number, clientY: number) => {
+    const container = essayRefs.current[submissionId];
+    if (!container) return null;
+
+    let pointRange: Range | null = null;
+    const doc = container.ownerDocument;
+
+    if ('caretPositionFromPoint' in doc) {
+      const caretPosition = (doc as Document & {
+        caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+      }).caretPositionFromPoint?.(clientX, clientY);
+
+      if (caretPosition) {
+        pointRange = doc.createRange();
+        pointRange.setStart(caretPosition.offsetNode, caretPosition.offset);
+        pointRange.collapse(true);
+      }
+    } else if ('caretRangeFromPoint' in doc) {
+      pointRange = (doc as Document & {
+        caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      }).caretRangeFromPoint?.(clientX, clientY) || null;
+    }
+
+    if (!pointRange) return null;
+
+    const textNode =
+      pointRange.startContainer.nodeType === Node.TEXT_NODE
+        ? pointRange.startContainer
+        : pointRange.startContainer.childNodes[pointRange.startOffset] || pointRange.startContainer.previousSibling;
+
+    if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return null;
+
+    const textContent = textNode.textContent || '';
+    if (!textContent.trim()) return null;
+
+    let start = Math.min(pointRange.startOffset, textContent.length);
+    let end = start;
+
+    while (start > 0 && /\S/.test(textContent[start - 1])) {
+      start -= 1;
+    }
+
+    while (end < textContent.length && /\S/.test(textContent[end])) {
+      end += 1;
+    }
+
+    if (start === end) return null;
+
+    const wordRange = doc.createRange();
+    wordRange.setStart(textNode, start);
+    wordRange.setEnd(textNode, end);
+    return wordRange;
+  };
+
+  const handleEssaySelection = (submissionId: string) => {
+    const container = essayRefs.current[submissionId];
+    const selection = window.getSelection();
+
+    if (!container || !selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      resetPendingSelection();
+      return false;
+    }
+
+    const range = selection.getRangeAt(0);
+    const hasSelection = setPendingSelectionFromRange(submissionId, range);
+
+    if (!hasSelection) {
+      selection.removeAllRanges();
+    }
+
+    return hasSelection;
+  };
+
+  const openAnnotationComposer = (submission: CASubmission) => {
+    if (pendingSelection?.submissionId !== submission.id) {
+      resetPendingSelection();
+    }
+
+    setAnnotationComposerSubmission(submission);
+    setAnnotationComposerOpen(true);
+  };
+
+  const openAnnotationComposerFromSelection = (submission: CASubmission) => {
+    const attemptDelays = [0, 30, 80, 160];
+    let opened = false;
+
+    attemptDelays.forEach((delay) => {
+      setTimeout(() => {
+        if (opened) return;
+
+        const hasSelection = handleEssaySelection(submission.id);
+        if (hasSelection) {
+          opened = true;
+          setAnnotationComposerSubmission(submission);
+          setAnnotationComposerOpen(true);
+        }
+      }, delay);
+    });
+  };
+
+  const applyAnnotation = () => {
+    if (!annotationComposerSubmission) {
+      return;
+    }
+
+    const currentDraft = getCurrentSentenceDraft(annotationComposerSubmission.id);
+
+    if (!currentDraft || !currentDraft.comment.trim()) {
+      toast.error('Add a comment before applying the annotation');
+      return;
+    }
+
+    if (currentDraft.abbreviations.length === 0) {
+      toast.error('Choose at least one abbreviation before applying the annotation');
+      return;
+    }
+
+    if (currentDraft.annotationId) {
+      setAnnotationsBySubmission((prev) => ({
+        ...prev,
+        [currentDraft.submissionId]: (prev[currentDraft.submissionId] || [])
+          .map((annotation) =>
+            annotation.id === currentDraft.annotationId
+              ? {
+                  ...annotation,
+                  text: currentDraft.text,
+                  start: currentDraft.start,
+                  end: currentDraft.end,
+                  type: currentDraft.abbreviations.join('|'),
+                  comment: currentDraft.comment.trim(),
+                }
+              : annotation,
+          )
+          .sort((a, b) => a.start - b.start),
+      }));
+
+      window.getSelection()?.removeAllRanges();
+      syncActiveSentenceUi(currentDraft);
+      return;
+    }
+
+    const nextAnnotationId = `sentence-${currentDraft.sentenceId}`;
+    const nextAnnotation: EssayAnnotation = {
+      id: nextAnnotationId,
+      text: currentDraft.text,
+      start: currentDraft.start,
+      end: currentDraft.end,
+      type: currentDraft.abbreviations.join('|'),
+      comment: currentDraft.comment.trim(),
+    };
+
+    setAnnotationsBySubmission((prev) => ({
+      ...prev,
+      [currentDraft.submissionId]: [...(prev[currentDraft.submissionId] || []), nextAnnotation].sort(
+        (a, b) => a.start - b.start,
+      ),
+    }));
+
+    upsertSentenceDraft(currentDraft.submissionId, currentDraft.sentenceId, (draft) => ({
+      ...draft,
+      annotationId: nextAnnotationId,
+    }));
+
+    window.getSelection()?.removeAllRanges();
+    syncActiveSentenceUi({
+      ...currentDraft,
+      annotationId: nextAnnotationId,
+    });
+  };
+
+  const handleAnnotationTypeDragStart = (event: React.DragEvent<HTMLButtonElement>, type: string) => {
+    event.dataTransfer.setData('text/plain', type);
+    event.dataTransfer.effectAllowed = 'move';
+  };
+
+  const togglePendingAnnotationType = (type: string) => {
+    if (!annotationComposerSubmission || !selectedSentenceId || !selectedSentence) {
+      return;
+    }
+
+    const currentDraft = getSentenceDraft(annotationComposerSubmission.id, selectedSentenceId);
+    if (!currentDraft) {
+      return;
+    }
+
+    const nextAbbreviations = currentDraft.abbreviations.includes(type)
+      ? currentDraft.abbreviations.filter((item) => item !== type)
+      : [...currentDraft.abbreviations, type];
+
+    setSelectedCodes(nextAbbreviations);
+    upsertSentenceDraft(annotationComposerSubmission.id, selectedSentenceId, (draft) => ({
+      ...draft,
+      abbreviations: nextAbbreviations,
+    }));
+    setPendingAnnotationTypes(nextAbbreviations);
+  };
+
+  const updatePendingAnnotationComment = (value: string) => {
+    if (!annotationComposerSubmission || !selectedSentenceId || !selectedSentence) {
+      setComment(value);
+      setPendingAnnotationComment(value);
+      return;
+    }
+
+    setComment(value);
+    upsertSentenceDraft(annotationComposerSubmission.id, selectedSentenceId, (draft) => ({
+      ...draft,
+      comment: value,
+    }));
+    setPendingAnnotationComment(value);
+  };
+
+  const handleAnnotationTypeDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const droppedType = event.dataTransfer.getData('text/plain');
+    if (annotationTypeOptions.some((option) => option.value === droppedType)) {
+      togglePendingAnnotationType(droppedType);
+    }
+  };
+
+  const handleAnnotationDropOnEssay = (
+    event: React.DragEvent<HTMLDivElement>,
+    submissionId: string,
+  ) => {
+    event.preventDefault();
+    const droppedType = event.dataTransfer.getData('text/plain');
+
+    if (!annotationTypeOptions.some((option) => option.value === droppedType)) {
+      return;
+    }
+
+    const wordRange = getWordRangeFromPoint(submissionId, event.clientX, event.clientY);
+    if (!wordRange) {
+      toast.error('Drop the abbreviation on a word or heading in the student work');
+      return;
+    }
+
+    const hasSelection = setPendingSelectionFromRange(submissionId, wordRange);
+    if (!hasSelection) return;
+
+    togglePendingAnnotationType(droppedType);
+  };
+
+  const openAnnotationEditor = (submissionId: string, annotation: EssayAnnotation) => {
+    setEditingAnnotation({ submissionId, annotation });
+    setEditingAnnotationTypes(parseAnnotationTypes(annotation.type));
+    setEditingAnnotationComment(annotation.comment);
+  };
+
+  const openComposerAnnotationEditor = (submissionId: string, annotation: EssayAnnotation) => {
+    const submissionContent = annotationComposerSubmission?.id === submissionId && annotationComposerSubmission.content
+      ? getSubmissionPlainText(annotationComposerSubmission.content)
+      : '';
+    const containingSentence = splitEssayIntoSentences(submissionContent).find(
+      (sentence) => sentence.start <= annotation.start && sentence.end >= annotation.end,
+    );
+    const sentenceId = containingSentence?.id || `${annotation.start}-${annotation.end}`;
+    const nextDraft: SentenceFeedbackDraft = {
+      submissionId,
+      sentenceId,
+      text: containingSentence?.text || annotation.text,
+      start: containingSentence?.start ?? annotation.start,
+      end: containingSentence?.end ?? annotation.end,
+      abbreviations: parseAnnotationTypes(annotation.type),
+      comment: annotation.comment,
+      annotationId: annotation.id,
+    };
+
+    upsertSentenceDraft(submissionId, sentenceId, () => nextDraft);
+    setPreviousSentenceId(selectedSentence?.id || selectedSentenceId || null);
+    setSelectedSentence({
+      id: sentenceId,
+      text: nextDraft.text,
+      start: nextDraft.start,
+      end: nextDraft.end,
+    });
+    setSelectedSentenceId(sentenceId);
+    setSelectedCodes(nextDraft.abbreviations);
+    setComment(nextDraft.comment);
+    syncActiveSentenceUi(nextDraft);
+  };
+
+  const handleComposerSentenceSelect = (sentence: SentenceSegment) => {
+    if (!annotationComposerSubmission) return;
+
+    const currentSubmissionId = annotationComposerSubmission.id;
+    const selected = setPendingSelectionFromSentence(currentSubmissionId, sentence);
+    if (!selected) return;
+
+    setPreviousSentenceId(selectedSentence?.id || selectedSentenceId || null);
+    setSelectedSentence(sentence);
+    setSelectedSentenceId(sentence.id);
+    setSelectedCodes([]);
+    setComment('');
+
+    const nextDraft: SentenceFeedbackDraft = {
+      submissionId: currentSubmissionId,
+      sentenceId: sentence.id,
+      text: sentence.text,
+      start: sentence.start,
+      end: sentence.end,
+      abbreviations: [],
+      comment: '',
+      annotationId: null,
+    };
+
+    upsertSentenceDraft(currentSubmissionId, sentence.id, () => nextDraft);
+
+    syncActiveSentenceUi(nextDraft);
+  };
+
+  const handleComposerDeleteAnnotation = () => {
+    if (!annotationComposerSubmission) {
+      return;
+    }
+
+    const currentDraft = getCurrentSentenceDraft(annotationComposerSubmission.id);
+    if (!currentDraft) {
+      return;
+    }
+
+    if (currentDraft.annotationId) {
+      deleteAnnotation(annotationComposerSubmission.id, currentDraft.annotationId);
+    }
+
+    setSentenceDraftsBySubmission((prev) => {
+      const submissionDrafts = prev[annotationComposerSubmission.id] || {};
+      if (!currentDraft.sentenceId || !submissionDrafts[currentDraft.sentenceId]) {
+        return prev;
+      }
+
+      const { [currentDraft.sentenceId]: _removed, ...remainingDrafts } = submissionDrafts;
+      return {
+        ...prev,
+        [annotationComposerSubmission.id]: remainingDrafts,
+      };
+    });
+    resetPendingSelection();
+  };
+
+  const updateAnnotation = () => {
+    if (!editingAnnotation || !editingAnnotationComment.trim()) {
+      toast.error('Add a comment before saving');
+      return;
+    }
+
+    setAnnotationsBySubmission((prev) => ({
+      ...prev,
+      [editingAnnotation.submissionId]: (prev[editingAnnotation.submissionId] || []).map((annotation) =>
+        annotation.id === editingAnnotation.annotation.id
+          ? { ...annotation, type: editingAnnotationTypes.join('|'), comment: editingAnnotationComment.trim() }
+          : annotation,
+      ),
+    }));
+
+    setEditingAnnotation(null);
+  };
+
+  const deleteAnnotation = (submissionId: string, annotationId: string) => {
+    setAnnotationsBySubmission((prev) => ({
+      ...prev,
+      [submissionId]: (prev[submissionId] || []).filter((annotation) => annotation.id !== annotationId),
+    }));
+    setSentenceDraftsBySubmission((prev) => {
+      const submissionDrafts = prev[submissionId] || {};
+      const nextDrafts = Object.fromEntries(
+        Object.entries(submissionDrafts).filter(([, draft]) => draft.annotationId !== annotationId),
+      );
+
+      return {
+        ...prev,
+        [submissionId]: nextDrafts,
+      };
+    });
+  };
+
+  const scrollToAnnotation = (submissionId: string, annotationId: string) => {
+    const container = essayRefs.current[submissionId];
+    const target = container?.querySelector<HTMLElement>(`[data-annotation-id="${annotationId}"]`);
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const renderAnnotatedEssay = (submission: CASubmission) => {
+    const content = submission.content || '';
+    const annotations = getSubmissionAnnotations(submission.id);
+    const segments: Array<{ key: string; text: string; annotation?: EssayAnnotation }> = [];
+    let cursor = 0;
+
+    annotations.forEach((annotation) => {
+      if (cursor < annotation.start) {
+        segments.push({
+          key: `${annotation.id}-before`,
+          text: content.slice(cursor, annotation.start),
+        });
+      }
+
+      segments.push({
+        key: annotation.id,
+        text: content.slice(annotation.start, annotation.end),
+        annotation,
+      });
+
+      cursor = annotation.end;
+    });
+
+    if (cursor < content.length) {
+      segments.push({
+        key: 'tail',
+        text: content.slice(cursor),
+      });
+    }
+
+    return (
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_260px]">
+        <div className="relative rounded bg-muted/50 p-3 text-sm">
+          <div
+            ref={(node) => {
+              essayRefs.current[submission.id] = node;
+            }}
+            className="whitespace-pre-wrap break-words leading-7"
+            onMouseUp={() => openAnnotationComposerFromSelection(submission)}
+            onKeyUp={() => openAnnotationComposerFromSelection(submission)}
+          >
+            {segments.map((segment) =>
+              segment.annotation ? (
+                <span key={segment.key} data-annotation-id={segment.annotation.id} className="rounded bg-amber-200/80 px-0.5">
+                  {segment.text}
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        className="ml-1 inline-flex select-none align-middle"
+                        contentEditable={false}
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <Badge variant="secondary" className="h-5 cursor-pointer px-1.5 text-[10px]">
+                          [{segment.annotation.type}]
+                        </Badge>
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" className="w-64 space-y-3">
+                      <div className="space-y-1">
+                        <p className="text-sm font-semibold">
+                          [{segment.annotation.type}] {annotationTypeMap[segment.annotation.type]}
+                        </p>
+                        <p className="text-sm text-muted-foreground">{segment.annotation.comment}</p>
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => openAnnotationEditor(submission.id, segment.annotation)}
+                        >
+                          <Edit className="mr-2 h-3.5 w-3.5" />
+                          Edit
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="text-destructive hover:text-destructive"
+                          onClick={() => deleteAnnotation(submission.id, segment.annotation!.id)}
+                        >
+                          <Trash2 className="mr-2 h-3.5 w-3.5" />
+                          Delete
+                        </Button>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </span>
+              ) : (
+                <span key={segment.key}>{segment.text}</span>
+              ),
+            )}
+          </div>
+          {pendingSelection?.submissionId === submission.id && (
+            <div
+              className="fixed z-50 w-72 rounded-lg border bg-background p-3 shadow-lg"
+              style={{
+                top: pendingSelection.top,
+                left: pendingSelection.left,
+                transform: 'translate(-50%, -100%)',
+              }}
+            >
+              <div className="space-y-3">
+                <Select value={pendingAnnotationTypes[0] ?? annotationTypeOptions[0].value} onValueChange={(value) => setPendingAnnotationTypes([value])}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select type" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {annotationTypeOptions.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.value} → {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Input
+                  value={pendingAnnotationComment}
+                  onChange={(event) => setPendingAnnotationComment(event.target.value)}
+                  placeholder="Add comment"
+                />
+                <div className="flex justify-end gap-2">
+                  <Button type="button" variant="ghost" size="sm" onClick={clearSelectionDraft}>
+                    Cancel
+                  </Button>
+                  <Button type="button" size="sm" onClick={applyAnnotation}>
+                    Apply
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="rounded border bg-background p-3">
+          <p className="mb-3 text-sm font-semibold">Feedback Summary</p>
+          <div className="space-y-2">
+            {annotations.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No inline annotations yet.</p>
+            ) : (
+              annotations.map((annotation) => (
+                <button
+                  key={annotation.id}
+                  type="button"
+                  className="w-full rounded-md border p-2 text-left text-sm transition-colors hover:bg-muted"
+                  onClick={() => scrollToAnnotation(submission.id, annotation.id)}
+                >
+                  <span className="font-medium">[{annotation.type}]</span> {annotation.text} → {annotation.comment}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderAnnotatedEssayEnhanced = (submission: CASubmission) => {
+    const content = submission.content || '';
+    const annotations = getSubmissionAnnotations(submission.id);
+    const segments: Array<{ key: string; text: string; annotation?: EssayAnnotation }> = [];
+    let cursor = 0;
+
+    annotations.forEach((annotation) => {
+      if (cursor < annotation.start) {
+        segments.push({
+          key: `${annotation.id}-before`,
+          text: content.slice(cursor, annotation.start),
+        });
+      }
+
+      segments.push({
+        key: annotation.id,
+        text: content.slice(annotation.start, annotation.end),
+        annotation,
+      });
+
+      cursor = annotation.end;
+    });
+
+    if (cursor < content.length) {
+      segments.push({
+        key: 'tail',
+        text: content.slice(cursor),
+      });
+    }
+
+    return (
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_280px]">
+        <div className="relative rounded bg-muted/50 p-3 text-sm">
+          <div
+            ref={(node) => {
+              essayRefs.current[submission.id] = node;
+            }}
+            className="whitespace-pre-wrap break-words leading-7"
+            onMouseUp={() => handleEssaySelection(submission.id)}
+            onKeyUp={() => handleEssaySelection(submission.id)}
+          >
+            {segments.map((segment) =>
+              segment.annotation ? (
+                <span key={segment.key} data-annotation-id={segment.annotation.id} className="rounded bg-amber-200/80 px-0.5">
+                  {segment.text}
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        className="ml-1 inline-flex items-center gap-1 rounded-full border border-primary/20 bg-background px-2 py-0.5 align-middle text-[10px] font-medium text-primary shadow-sm transition-colors hover:bg-primary/5"
+                        contentEditable={false}
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <MessageSquare className="h-3 w-3" />
+                        <span>
+                          [{parseAnnotationTypes(segment.annotation.type).join(', ')}] {segment.annotation.comment}
+                        </span>
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" className="w-64 space-y-3">
+                      <div className="space-y-1">
+                        <p className="text-sm font-semibold">
+                          [{parseAnnotationTypes(segment.annotation.type).join(', ')}]
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {parseAnnotationTypes(segment.annotation.type)
+                            .map((type) => `${type}: ${annotationTypeMap[type]}`)
+                            .join(' | ')}
+                        </p>
+                        <p className="text-sm text-muted-foreground">{segment.annotation.comment}</p>
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => openAnnotationEditor(submission.id, segment.annotation)}
+                        >
+                          <Edit className="mr-2 h-3.5 w-3.5" />
+                          Edit
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="text-destructive hover:text-destructive"
+                          onClick={() => deleteAnnotation(submission.id, segment.annotation.id)}
+                        >
+                          <Trash2 className="mr-2 h-3.5 w-3.5" />
+                          Delete
+                        </Button>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </span>
+              ) : (
+                <span key={segment.key}>{segment.text}</span>
+              ),
+            )}
+          </div>
+        </div>
+
+        <div className="rounded border bg-background p-3">
+          <div className="space-y-3">
+            <div>
+              <p className="text-sm font-semibold">Feedback Summary</p>
+              <p className="text-xs text-muted-foreground">
+                Open the grading workspace to review sentences, attach comment bubbles, and submit inline feedback.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="rounded-xl border bg-muted/40 p-3">
+                <p className="font-medium text-foreground">Total errors</p>
+                <p className="mt-1 text-xl font-semibold text-foreground">{annotations.length}</p>
+              </div>
+              <div className="rounded-xl border bg-muted/40 p-3">
+                <p className="font-medium text-foreground">Top issues</p>
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {getFeedbackSummary(submission.id).slice(0, 3).map((item) => (
+                    <Badge key={item.type} variant="secondary" className="rounded-full px-2 py-0.5 text-[10px]">
+                      [{item.type}] {item.count}
+                    </Badge>
+                  ))}
+                  {annotations.length === 0 && <span className="text-muted-foreground">None yet</span>}
+                </div>
+              </div>
+            </div>
+            <Button
+              type="button"
+              className="w-full"
+              onClick={() => {
+                openAnnotationComposer(submission);
+              }}
+            >
+              Open Feedback Workspace
+            </Button>
+            <div className="space-y-2">
+              {annotations.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No inline annotations yet.</p>
+              ) : (
+                annotations.map((annotation) => (
+                  <button
+                    key={annotation.id}
+                    type="button"
+                    className="w-full rounded-md border p-2 text-left text-sm transition-colors hover:bg-muted"
+                    onClick={() => scrollToAnnotation(submission.id, annotation.id)}
+                  >
+                    <span className="font-medium">[{parseAnnotationTypes(annotation.type).join(', ')}]</span> {annotation.text} - {annotation.comment}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderComposerPreview = () => {
+    if (!annotationComposerSubmission?.content) {
+      return 'No submission content available.';
+    }
+
+    const content = getSubmissionPlainText(annotationComposerSubmission.content);
+    const savedAnnotations = getSubmissionAnnotations(annotationComposerSubmission.id);
+    const previewAnnotations = [...savedAnnotations];
+
+    if (pendingSelection?.submissionId === annotationComposerSubmission.id) {
+      previewAnnotations.push({
+        id: 'pending-preview',
+        text: pendingSelection.text,
+        start: pendingSelection.start,
+        end: pendingSelection.end,
+        type: pendingAnnotationTypes.join('|'),
+        comment: pendingAnnotationComment.trim() || 'Draft annotation',
+      });
+    }
+
+    previewAnnotations.sort((a, b) => a.start - b.start);
+
+    const segments: Array<{ key: string; text: string; annotation?: EssayAnnotation; isPending?: boolean }> = [];
+    let cursor = 0;
+
+    previewAnnotations.forEach((annotation) => {
+      if (cursor < annotation.start) {
+        segments.push({
+          key: `${annotation.id}-before`,
+          text: content.slice(cursor, annotation.start),
+        });
+      }
+
+      segments.push({
+        key: annotation.id,
+        text: content.slice(annotation.start, annotation.end),
+        annotation,
+        isPending: annotation.id === 'pending-preview',
+      });
+
+      cursor = annotation.end;
+    });
+
+    if (cursor < content.length) {
+      segments.push({
+        key: 'tail',
+        text: content.slice(cursor),
+      });
+    }
+
+    return segments.map((segment) =>
+      segment.annotation ? (
+        <span
+          key={segment.key}
+          role="button"
+          tabIndex={0}
+          className={cn(
+            'rounded px-0.5 cursor-pointer',
+            segment.isPending ? 'bg-amber-200 ring-1 ring-amber-400' : 'bg-amber-100/70',
+          )}
+          onClick={() => {
+            if (!segment.isPending && annotationComposerSubmission) {
+              openComposerAnnotationEditor(annotationComposerSubmission.id, segment.annotation);
+            }
+          }}
+          onKeyDown={(event) => {
+            if ((event.key === 'Enter' || event.key === ' ') && !segment.isPending && annotationComposerSubmission) {
+              event.preventDefault();
+              openComposerAnnotationEditor(annotationComposerSubmission.id, segment.annotation);
+            }
+          }}
+        >
+          {segment.text}
+          <span
+            className={cn(
+              'ml-1 inline-flex items-center rounded-full border px-2 py-0.5 align-middle text-[10px] font-medium shadow-sm',
+              segment.isPending
+                ? 'border-primary/30 bg-background text-primary'
+                : 'border-slate-200 bg-background text-slate-700',
+            )}
+          >
+            [{parseAnnotationTypes(segment.annotation.type).join(', ')}]
+          </span>
+        </span>
+      ) : (
+        <span key={segment.key}>{segment.text}</span>
+      ),
+    );
   };
 
   const getDeadlineStatus = (deadline: string | null) => {
@@ -396,6 +1638,24 @@ const CAProjects = () => {
       s.student_id.toLowerCase().includes(search)
     );
   };
+
+  const submissionHasTeacherReview = (submission: CASubmission) =>
+    !!submission.feedback || getSubmissionAnnotations(submission.id).length > 0;
+
+  const composerContent = annotationComposerSubmission?.content
+    ? getSubmissionPlainText(annotationComposerSubmission.content)
+    : '';
+  const composerCurrentDraft = annotationComposerSubmission
+    ? getCurrentSentenceDraft(annotationComposerSubmission.id)
+    : null;
+  const composerAnnotations = annotationComposerSubmission
+    ? getSubmissionAnnotationsForSubmit(annotationComposerSubmission.id)
+    : [];
+  const composerSummary = annotationComposerSubmission
+    ? getFeedbackSummary(annotationComposerSubmission.id)
+    : [];
+  const composerPreviewAnnotation = getComposerPreviewAnnotation();
+  const composerStep = getComposerStep();
 
   if (loading) {
     return (
@@ -792,8 +2052,8 @@ const CAProjects = () => {
                           <div key={stage.value} className="flex items-center justify-between p-3 border rounded-lg">
                             <span className="font-medium">{stage.label}</span>
                             {sub ? (
-                              <Badge variant={sub.feedback ? 'default' : 'secondary'}>
-                                {sub.feedback ? 'Reviewed' : 'Pending'}
+                              <Badge variant={submissionHasTeacherReview(sub) ? 'default' : 'secondary'}>
+                                {submissionHasTeacherReview(sub) ? 'Reviewed' : 'Pending'}
                               </Badge>
                             ) : (
                               <Badge variant="outline">Not Submitted</Badge>
@@ -843,19 +2103,17 @@ const CAProjects = () => {
                                       <CardTitle className="text-base">{submission.students?.full_name}</CardTitle>
                                       <CardDescription>ID: {submission.students?.student_id}</CardDescription>
                                     </div>
-                                    <Badge variant={submission.feedback ? 'default' : 'secondary'}>
-                                      {submission.feedback ? 'Reviewed' : 'Pending'}
+                                    <Badge variant={submissionHasTeacherReview(submission) ? 'default' : 'secondary'}>
+                                      {submissionHasTeacherReview(submission) ? 'Reviewed' : 'Pending'}
                                     </Badge>
                                   </div>
                                 </CardHeader>
                                 <CardContent className="space-y-3">
                                   {submission.content && (
-                                    <div className="bg-muted/50 p-3 rounded text-sm">
-                                      <div 
-                                        className="prose prose-sm max-w-none"
-                                        dangerouslySetInnerHTML={{ __html: sanitizeHtml(submission.content) }}
-                                      />
-                                    </div>
+                                    renderAnnotatedEssayEnhanced({
+                                      ...submission,
+                                      content: getSubmissionPlainText(submission.content),
+                                    })
                                   )}
                                   {submission.feedback && (
                                     <div className="bg-primary/5 p-3 rounded text-sm border border-primary/20">
@@ -903,6 +2161,140 @@ const CAProjects = () => {
               <Button onClick={handleProvideFeedback} className="w-full">
                 Save Feedback
               </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={annotationComposerOpen} onOpenChange={(open) => !open && clearSelectionDraft()}>
+          <DialogContent className="h-[94vh] max-w-[98vw] overflow-hidden border-0 bg-[#f8fafc] p-4 shadow-2xl sm:p-6">
+            <DialogHeader>
+              <DialogTitle>Add Inline Feedback</DialogTitle>
+              <DialogDescription>
+                A guided grading workspace inspired by modern document commenting tools.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid h-full gap-5 xl:grid-cols-[minmax(0,65%)_minmax(0,35%)]">
+              <div className="min-h-0 rounded-[28px] border bg-white p-6 shadow-sm">
+                <div className="mb-4 flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-base font-semibold text-foreground">Student Work</p>
+                    <p className="text-sm text-muted-foreground">
+                      Hover to preview, click a sentence to start feedback, and use the floating toolbar for quick actions.
+                    </p>
+                  </div>
+                  <Badge variant="outline" className="rounded-full px-3 py-1">
+                    {annotationComposerSubmission?.students?.full_name || 'Submission'}
+                  </Badge>
+                </div>
+                <div
+                  ref={(node) => {
+                    if (annotationComposerSubmission) {
+                      essayRefs.current[annotationComposerSubmission.id] = node;
+                    }
+                  }}
+                  className="h-[74vh] overflow-y-auto rounded-[24px] bg-slate-50 p-6"
+                >
+                  <InlineEditor
+                    content={composerContent}
+                    annotations={composerAnnotations}
+                    selectedSentenceId={selectedSentence?.id || selectedSentenceId}
+                    previousSentenceId={previousSentenceId}
+                    selectedTypes={selectedCodes}
+                    onSentenceSelect={handleComposerSentenceSelect}
+                    onQuickType={togglePendingAnnotationType}
+                    onEditAnnotation={(annotation) => {
+                      if (annotationComposerSubmission) {
+                        openComposerAnnotationEditor(annotationComposerSubmission.id, annotation);
+                      }
+                    }}
+                    onDeleteAnnotation={(annotationId) => {
+                      if (annotationComposerSubmission) {
+                        deleteAnnotation(annotationComposerSubmission.id, annotationId);
+                        if (composerCurrentDraft?.annotationId === annotationId) {
+                          resetPendingSelection();
+                        }
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+
+              <FeedbackPanel
+                selectedText={selectedSentence?.text || composerCurrentDraft?.text || ''}
+                selectedTypes={selectedCodes}
+                comment={comment}
+                previewAnnotation={composerPreviewAnnotation}
+                totalErrors={composerAnnotations.length}
+                errorBreakdown={composerSummary}
+                isEditing={!!composerCurrentDraft?.annotationId}
+                canApply={!!selectedSentence && selectedCodes.length > 0 && !!comment.trim()}
+                canSubmit={!!annotationComposerSubmission && canSubmitInlineFeedback(annotationComposerSubmission.id)}
+                saving={savingAnnotationsFor === annotationComposerSubmission?.id}
+                step={composerStep}
+                onToggleType={togglePendingAnnotationType}
+                onCommentChange={updatePendingAnnotationComment}
+                onSuggestCorrection={suggestCorrection}
+                onApply={applyAnnotation}
+                onSubmit={() => {
+                  if (annotationComposerSubmission) {
+                    handleSubmitInlineFeedback(annotationComposerSubmission.id);
+                  }
+                }}
+                onDelete={composerCurrentDraft?.annotationId ? handleComposerDeleteAnnotation : undefined}
+              />
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={!!editingAnnotation} onOpenChange={(open) => !open && setEditingAnnotation(null)}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Edit Annotation</DialogTitle>
+              <DialogDescription>Update the feedback type or comment for this highlight.</DialogDescription>
+            </DialogHeader>
+            <div className="mt-4 space-y-4">
+              <div className="space-y-2">
+                <Label>Abbreviation Type</Label>
+                <Select value={editingAnnotationTypes[0] ?? annotationTypeOptions[0].value} onValueChange={(value) => setEditingAnnotationTypes([value])}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select type" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {annotationTypeOptions.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.value} → {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label>Comment</Label>
+                <Input
+                  value={editingAnnotationComment}
+                  onChange={(event) => setEditingAnnotationComment(event.target.value)}
+                  placeholder="Add comment"
+                />
+              </div>
+              <div className="flex justify-between gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="text-destructive hover:text-destructive"
+                  onClick={() => {
+                    if (editingAnnotation) {
+                      deleteAnnotation(editingAnnotation.submissionId, editingAnnotation.annotation.id);
+                    }
+                    setEditingAnnotation(null);
+                  }}
+                >
+                  <Trash2 className="mr-2 h-4 w-4" />
+                  Delete
+                </Button>
+                <Button type="button" onClick={updateAnnotation}>
+                  Save Changes
+                </Button>
+              </div>
             </div>
           </DialogContent>
         </Dialog>

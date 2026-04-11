@@ -18,7 +18,13 @@ const loginSchema = z.object({
 const signupSchema = z.object({
   fullName: z.string().min(2, 'Name must be at least 2 characters'),
   email: z.string().email('Invalid email address'),
-  password: z.string().min(6, 'Password must be at least 6 characters'),
+  password: z
+    .string()
+    .min(8, 'Password must be at least 8 characters')
+    .regex(/[A-Z]/, 'Password must include an uppercase letter')
+    .regex(/[a-z]/, 'Password must include a lowercase letter')
+    .regex(/[0-9]/, 'Password must include a number')
+    .regex(/[^A-Za-z0-9]/, 'Password must include a special character'),
 });
 
 const resetSchema = z.object({
@@ -103,7 +109,7 @@ export default function Auth() {
       if (error.message.includes('Network error') || isNetworkError(error)) {
         setShowRetryButton(true);
         setLastAction('signup');
-        toast.error('Unable to connect. Please check your internet and try again.');
+        toast.error('Unable to connect to server. Please check your internet and try again.');
       } else if (error.message.includes('already registered')) {
         toast.error('This email is already registered. Please sign in instead.');
       } else {
@@ -311,6 +317,9 @@ export default function Auth() {
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="signup-password">Password</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Use 8+ characters with uppercase, lowercase, number, and special character.
+                  </p>
                   <Input id="signup-password" type="password" placeholder="••••••••" value={signupPassword} onChange={(e) => setSignupPassword(e.target.value)} required />
                 </div>
                 <Button type="submit" className="w-full" disabled={isLoading}>
@@ -323,20 +332,9 @@ export default function Auth() {
           
           {showRetryButton && (
             <div className="mt-4 p-4 bg-destructive/10 rounded-lg border border-destructive/20">
-              <p className="text-sm font-medium text-foreground mb-1 text-center">
-                Connection issue detected
-              </p>
-              <p className="text-sm text-muted-foreground mb-2 text-center">
-                Your current network may be blocking access to our servers. Try these steps:
-              </p>
-              <ul className="text-sm text-muted-foreground mb-3 space-y-1 list-disc list-inside">
-                <li>Switch to mobile data or a personal hotspot</li>
-                <li>Connect from a different Wi-Fi network</li>
-                <li>Ask your network administrator to allow access</li>
-              </ul>
               <Button onClick={handleRetry} variant="outline" className="w-full" disabled={isLoading}>
                 {isLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
-                Retry Connection
+                Retry
               </Button>
             </div>
           )}

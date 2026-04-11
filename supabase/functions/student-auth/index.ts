@@ -522,10 +522,10 @@ Deno.serve(async (req) => {
         case 'notices': {
           const result = await supabaseAdmin
             .from('student_notices')
-            .select('id, title, content, notice_type, is_read, read_at, created_at')
+            .select('id, title, content, notice_type, is_read, read_at, created_at, expires_at')
             .eq('student_id', studentId)
             .order('created_at', { ascending: false })
-          data = result.data
+          data = (result.data || []).filter((notice) => !notice.expires_at || new Date(notice.expires_at).getTime() > Date.now())
           error = result.error
           break
         }
@@ -541,7 +541,7 @@ Deno.serve(async (req) => {
           if (student?.section_id) {
             const result = await supabaseAdmin
               .from('quizzes')
-              .select('id, title, description, is_active, created_at')
+              .select('id, title, description, is_active, created_at, duration_minutes')
               .eq('section_id', student.section_id)
               .eq('is_active', true)
               .order('created_at', { ascending: false })
@@ -747,7 +747,7 @@ Deno.serve(async (req) => {
             }
             const result = await supabaseAdmin
               .from('ca_submissions')
-              .select('id, project_id, stage, content, feedback, submitted_at')
+              .select('id, project_id, stage, content, feedback, inline_annotations, submitted_at')
               .eq('student_id', studentId)
               .eq('project_id', projectId)
             data = result.data
@@ -755,7 +755,7 @@ Deno.serve(async (req) => {
           } else {
             const result = await supabaseAdmin
               .from('ca_submissions')
-              .select('id, project_id, stage, content, feedback, submitted_at')
+              .select('id, project_id, stage, content, feedback, inline_annotations, submitted_at')
               .eq('student_id', studentId)
             data = result.data
             error = result.error

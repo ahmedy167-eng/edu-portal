@@ -11,6 +11,7 @@ export default defineConfig(({ mode }) => ({
     hmr: {
       overlay: false,
     },
+    preTransformRequests: true,
   },
   plugins: [react(), mode === "development" && componentTagger()].filter(Boolean),
   resolve: {
@@ -20,6 +21,30 @@ export default defineConfig(({ mode }) => ({
     dedupe: ['react', 'react-dom', 'react/jsx-runtime'],
   },
   optimizeDeps: {
-    include: ['react', 'react-dom', 'next-themes'],
+    include: [
+      'react',
+      'react-dom',
+      'react-router-dom',
+      'next-themes',
+      '@tanstack/react-query',
+      '@supabase/supabase-js',
+      'lucide-react',
+    ],
+    exclude: ['@vite/preload-helper'],
+  },
+  build: {
+    target: 'esnext',
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor': ['react', 'react-dom', 'react-router-dom'],
+          'queries': ['@tanstack/react-query'],
+          'supabase': ['@supabase/supabase-js'],
+          'icons': ['lucide-react'],
+        },
+      },
+    },
+    reportCompressedSize: false,
+    chunkSizeWarningLimit: 1000,
   },
 }));

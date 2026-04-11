@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback, createContext, useContext, ReactNode } from 'react';
+import { useState, useEffect, useCallback, createContext, useContext, ReactNode, useMemo } from 'react';
 import { User, Session } from '@supabase/supabase-js';
 import { supabase } from '@/integrations/supabase/client';
+import { logLoginFailure, logLoginSuccess, logLogout } from '@/lib/auditLogger';
 
 const AUTH_PROXY_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/auth-proxy`;
 
@@ -241,10 +242,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const { data, error } = await supabase.auth.signInWithPassword({ email, password });
 
       if (error && !isNetworkError(error)) {
+        await logLoginFailure(email, error.message);
         return { error };
       }
 
       if (!error && data.session) {
+        await logLoginSuccess(data.session.user.id, email);
         // Session is already established by the SDK
         return { error: null };
       }
@@ -264,6 +267,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
 
       if (error) {
+        await logLoginFailure(email, error.message);
         return { error };
       }
 
@@ -277,6 +281,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return { error: setErr };
       }
 
+      await logLoginSuccess(data.session.user.id, email);
+
       return { error: null };
     } catch (err) {
       if (isNetworkError(err)) {
@@ -287,7 +293,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const signOut = async () => {
+    const userId = user?.id;
+    const email = user?.email || 'unknown';
+
     try {
+      if (userId) {
+        await logLogout(userId, email);
+      }
+
       const accessToken = session?.access_token;
       await proxyFetch({ action: 'sign-out', accessToken });
     } catch {
@@ -296,8 +309,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await supabase.auth.signOut();
   };
 
+  // Memoize context value to prevent unnecessary re-renders
+  const contextValue = useMemo<AuthContextType>(() => ({
+    user,
+    session,
+    loading,
+    connectionError,
+    retryConnection,
+    signUp,
+    signIn,
+    signOut,
+  }), [user, session, loading, connectionError, retryConnection, signUp, signIn, signOut]);
+
   return (
-    <AuthContext.Provider value={{ user, session, loading, connectionError, retryConnection, signUp, signIn, signOut }}>
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

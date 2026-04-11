@@ -6,7 +6,8 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Users, BookOpen, CheckSquare, Clock, Plus, AlertTriangle } from 'lucide-react';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
+import { Users, BookOpen, CheckSquare, Clock, Plus, AlertTriangle, MessageSquare, Mail } from 'lucide-react';
 import { TeacherMessagesDropdown } from '@/components/layout/TeacherMessagesDropdown';
 import { Clock as ClockComponent } from '@/components/Clock';
 import { format, isToday, isPast, isThisWeek, parseISO } from 'date-fns';
@@ -27,6 +28,7 @@ interface DashboardStats {
   activeClasses: number;
   pendingTasks: number;
   todayTasks: number;
+  unreadMessages: number;
 }
 
 export default function Dashboard() {
@@ -36,17 +38,42 @@ export default function Dashboard() {
     activeClasses: 0,
     pendingTasks: 0,
     todayTasks: 0,
+    unreadMessages: 0,
   });
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [teacherName, setTeacherName] = useState<string | null>(null);
+  const [showMessageNotification, setShowMessageNotification] = useState(false);
+  const [hasShownNotification, setHasShownNotification] = useState(false);
 
   useEffect(() => {
     if (user) {
       fetchDashboardData();
       fetchTeacherProfile();
+
+      // Set up realtime subscription for message updates
+      const channel = supabase
+        .channel('dashboard-messages')
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'messages',
+          },
+          (payload) => {
+            // Show notification for new messages received
+            setShowMessageNotification(true);
+            fetchDashboardData();
+          }
+        )
+        .subscribe();
+
+      return () => {
+        supabase.removeChannel(channel);
+      };
     }
-  }, [user]);
+  }, [user, hasShownNotification]);
 
   const fetchTeacherProfile = async () => {
     if (!user) return;
@@ -89,6 +116,13 @@ export default function Dashboard() {
         .eq('is_completed', false)
         .order('due_date', { ascending: true });
 
+      const { count: unreadMessagesCount } = await supabase
+        .from('messages')
+        .select('*', { count: 'exact', head: true })
+        .eq('sender_type', 'student')
+        .or(`recipient_user_id.eq.${user.id},and(recipient_type.eq.admin,recipient_user_id.is.null)`)
+        .eq('is_read', false);
+
       const allTasks = tasksData || [];
       const pendingCount = allTasks.length;
       const todayCount = allTasks.filter(t => 
@@ -100,7 +134,14 @@ export default function Dashboard() {
         activeClasses: schedulesCount || 0,
         pendingTasks: pendingCount,
         todayTasks: todayCount,
+        unreadMessages: unreadMessagesCount || 0,
       });
+
+      // Show notification if there are unread messages and we haven't shown it yet
+      if ((unreadMessagesCount || 0) > 0 && !hasShownNotification && loading) {
+        setShowMessageNotification(true);
+        setHasShownNotification(true);
+      }
 
       const { data: allTasksData } = await supabase
         .from('tasks')
@@ -156,10 +197,42 @@ export default function Dashboard() {
     { title: 'Active Classes', value: stats.activeClasses, icon: BookOpen, gradient: 'from-teal-500/20 to-teal-500/5' },
     { title: 'Pending Tasks', value: stats.pendingTasks, icon: CheckSquare, gradient: 'from-green-500/20 to-green-500/5' },
     { title: "Today's Tasks", value: stats.todayTasks, icon: Clock, gradient: 'from-purple-500/20 to-purple-500/5' },
+    { title: 'Unread Messages', value: stats.unreadMessages, icon: MessageSquare, gradient: stats.unreadMessages > 0 ? 'from-red-500/20 to-red-500/5' : 'from-blue-500/20 to-blue-500/5', highlight: stats.unreadMessages > 0 },
   ];
 
   return (
     <DashboardLayout>
+      {/* Message Notification Dialog */}
+      <Dialog open={showMessageNotification} onOpenChange={setShowMessageNotification}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <div className="flex items-center gap-3">
+              <div className="bg-blue-100 dark:bg-blue-900/30 p-3 rounded-full">
+                <Mail className="h-6 w-6 text-blue-600 dark:text-blue-400" />
+              </div>
+              <div>
+                <DialogTitle className="text-lg">New Messages Received</DialogTitle>
+              </div>
+            </div>
+          </DialogHeader>
+          <DialogDescription className="py-4">
+            <div className="space-y-3">
+              <p className="text-foreground font-medium">
+                You have <span className="text-lg font-bold text-blue-600">{stats.unreadMessages}</span> new {stats.unreadMessages === 1 ? 'message' : 'messages'} from students.
+              </p>
+              <p className="text-sm text-muted-foreground">
+                💡 Click the <span className="font-semibold text-foreground">bell icon</span> in the top right corner to view and reply to your messages.
+              </p>
+            </div>
+          </DialogDescription>
+          <DialogFooter>
+            <Button variant="default" onClick={() => setShowMessageNotification(false)} className="w-full">
+              Got It
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <div className="p-6 space-y-6">
         {/* Header */}
         <div className="flex items-center justify-between animate-in">
@@ -184,21 +257,28 @@ export default function Dashboard() {
         </div>
 
         {/* Stats Cards */}
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5">
           {statsCards.map((stat, index) => (
-            <Card key={stat.title} className={`min-h-[120px] animate-in stagger-${index + 1}`}>
-              <CardContent className="p-6">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm font-medium text-muted-foreground">{stat.title}</p>
-                    <p className="text-3xl font-bold">{stat.value}</p>
+            <Link key={stat.title} to={stat.title === 'Unread Messages' ? '/staff-chat' : '#'} className={stat.title === 'Unread Messages' ? 'cursor-pointer' : ''}>
+              <Card className={`min-h-[120px] animate-in stagger-${index + 1} transition-all hover:shadow-lg ${stat.highlight ? 'border-red-500/50 bg-red-50/30 dark:bg-red-950/20' : ''} ${stat.title === 'Unread Messages' && stat.value > 0 ? 'hover:bg-red-100/50 dark:hover:bg-red-950/30' : ''}`}>
+                <CardContent className="p-6">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm font-medium text-muted-foreground">{stat.title}</p>
+                      <div className="flex items-center gap-2">
+                        <p className="text-3xl font-bold">{stat.value}</p>
+                        {stat.title === 'Unread Messages' && stat.value > 0 && (
+                          <Badge variant="destructive" className="animate-pulse">{stat.value} new</Badge>
+                        )}
+                      </div>
+                    </div>
+                    <div className={`p-3 rounded-lg bg-gradient-to-br ${stat.gradient}`}>
+                      <stat.icon className={`h-6 w-6 text-foreground ${stat.highlight ? 'animate-bounce' : ''}`} />
+                    </div>
                   </div>
-                  <div className={`p-3 rounded-lg bg-gradient-to-br ${stat.gradient}`}>
-                    <stat.icon className="h-6 w-6 text-foreground" />
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
+                </CardContent>
+              </Card>
+            </Link>
           ))}
         </div>
 

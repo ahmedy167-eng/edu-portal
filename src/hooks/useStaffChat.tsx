@@ -1,3 +1,4 @@
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 
@@ -8,6 +9,13 @@ export interface StaffMessage {
   sender_type: string | null;
   recipient_type: string | null;
   content: string;
+  attachment_url?: string | null;
+  attachment_type?: string | null;
+  attachment_name?: string | null;
+  attachment_size?: number | null;
+  is_pinned?: boolean | null;
+  pinned_at?: string | null;
+  pinned_by?: string | null;
   created_at: string;
 }
 
@@ -16,6 +24,8 @@ export interface StaffProfile {
   full_name: string;
   role?: string;
 }
+
+const ATTACHMENT_BUCKET = 'message-attachments';
 
 export function useStaffList(currentUserId: string | null) {
   const [staff, setStaff] = useState<StaffProfile[]>([]);
@@ -101,7 +111,10 @@ export function useStaffConversations(currentUserId: string | null) {
         if (!contactId) continue;
 
         // last message preview + time
-        const lastMessage = entry.last_message || entry.lastMessage || entry.last_message_obj?.content || null;
+        const fallbackPreview = entry.last_message_obj?.attachment_name
+          ? `Attachment: ${entry.last_message_obj.attachment_name}`
+          : 'Sent an attachment';
+        const lastMessage = entry.last_message || entry.lastMessage || entry.last_message_obj?.content || fallbackPreview;
         const lastMessageTime = entry.last_message_time || entry.lastMessage?.created_at || entry.last_message_obj?.created_at || null;
 
         // Count unread messages from contact to current user
@@ -153,6 +166,7 @@ export function useStaffConversations(currentUserId: string | null) {
 export function useStaffThread(currentUserId: string | null, otherUserId: string | null) {
   const [messages, setMessages] = useState<StaffMessage[]>([]);
   const [loading, setLoading] = useState(false);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const channelRef = useRef<any>(null);
 
   const fetchThread = useCallback(async () => {
@@ -204,8 +218,15 @@ export function useStaffThread(currentUserId: string | null, otherUserId: string
         if (!m) return;
         const involves = (m.sender_user_id === currentUserId && m.recipient_user_id === otherUserId) || (m.sender_user_id === otherUserId && m.recipient_user_id === currentUserId);
         if (involves) {
-          setMessages(prev => [...prev, m]);
+          setMessages(prev => (prev.some(item => item.id === m.id) ? prev : [...prev, m]));
         }
+      })
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'messages', filter: `sender_type=eq.staff` }, payload => {
+        const m = payload.new as any;
+        if (!m) return;
+        const involves = (m.sender_user_id === currentUserId && m.recipient_user_id === otherUserId) || (m.sender_user_id === otherUserId && m.recipient_user_id === currentUserId);
+        if (!involves) return;
+        setMessages(prev => prev.map(item => (item.id === m.id ? m : item)));
       })
       .subscribe();
 
@@ -216,25 +237,96 @@ export function useStaffThread(currentUserId: string | null, otherUserId: string
     };
   }, [fetchThread]);
 
-  const sendMessage = useCallback(async (content: string) => {
+  const sendMessage = useCallback(async (content: string, attachmentFile?: File | null) => {
     if (!currentUserId || !otherUserId) return false;
+    if (!content.trim() && !attachmentFile) return false;
+
     try {
-      const { error } = await supabase.from('messages').insert({
+      let attachment_url: string | null = null;
+      let attachment_type: string | null = null;
+      let attachment_name: string | null = null;
+      let attachment_size: number | null = null;
+
+      if (attachmentFile) {
+        const maxSizeBytes = 15 * 1024 * 1024;
+        if (attachmentFile.size > maxSizeBytes) {
+          toast.error('Attachment is too large (max 15MB)');
+          return false;
+        }
+
+        setUploadingAttachment(true);
+        const safeName = attachmentFile.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const filePath = `${currentUserId}/${Date.now()}-${safeName}`;
+
+        const { error: uploadError } = await supabase.storage
+          .from(ATTACHMENT_BUCKET)
+          .upload(filePath, attachmentFile, { upsert: false });
+
+        if (uploadError) {
+          throw uploadError;
+        }
+
+        const { data: publicUrlData } = supabase.storage
+          .from(ATTACHMENT_BUCKET)
+          .getPublicUrl(filePath);
+
+        attachment_url = publicUrlData.publicUrl;
+        attachment_type = attachmentFile.type || null;
+        attachment_name = attachmentFile.name;
+        attachment_size = attachmentFile.size;
+      }
+
+      const normalizedContent = content.trim() || (attachment_name ? `Attachment: ${attachment_name}` : 'Attachment');
+      const { data, error } = await supabase.from('messages').insert({
         sender_user_id: currentUserId,
         recipient_user_id: otherUserId,
         sender_type: 'staff',
         recipient_type: 'staff',
-        content: content,
-      });
+        content: normalizedContent,
+        attachment_url,
+        attachment_type,
+        attachment_name,
+        attachment_size,
+      }).select('*').single();
 
       if (error) throw error;
+      if (data) {
+        setMessages(prev => [...prev, data as StaffMessage]);
+      }
       return true;
     } catch (err) {
       console.error('Failed to send staff message', err);
       toast.error('Failed to send message');
       return false;
+    } finally {
+      setUploadingAttachment(false);
     }
   }, [currentUserId, otherUserId]);
 
-  return { messages, loading, fetchThread, sendMessage };
+  const togglePin = useCallback(async (messageId: string, shouldPin: boolean) => {
+    if (!currentUserId) return false;
+    try {
+      const updates = shouldPin
+        ? { is_pinned: true, pinned_at: new Date().toISOString(), pinned_by: currentUserId }
+        : { is_pinned: false, pinned_at: null, pinned_by: null };
+
+      const { error } = await supabase
+        .from('messages')
+        .update(updates)
+        .eq('id', messageId);
+
+      if (error) throw error;
+
+      setMessages(prev =>
+        prev.map(msg => (msg.id === messageId ? { ...msg, ...updates } : msg))
+      );
+      return true;
+    } catch (err) {
+      console.error('Failed to update pin', err);
+      toast.error('Failed to update pinned state');
+      return false;
+    }
+  }, [currentUserId]);
+
+  return { messages, loading, uploadingAttachment, fetchThread, sendMessage, togglePin };
 }

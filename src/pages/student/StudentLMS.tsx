@@ -5,7 +5,9 @@ import { StudentLayout } from '@/components/student/StudentLayout';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
-import { BookOpen, Trophy, CheckCircle, Clock, Loader2 } from 'lucide-react';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { BookOpen, Trophy, CheckCircle, Clock, Loader2, X } from 'lucide-react';
 import { toast } from 'sonner';
 
 interface LMSProgress {
@@ -13,6 +15,8 @@ interface LMSProgress {
   unit_name: string;
   points: number;
   is_completed: boolean;
+  skill_type?: string;
+  created_at?: string;
   updated_at: string;
 }
 
@@ -21,6 +25,8 @@ const StudentLMS = () => {
   const { getData } = useStudentApi();
   const [progress, setProgress] = useState<LMSProgress[]>([]);
   const [loading, setLoading] = useState(true);
+  const [selectedUnit, setSelectedUnit] = useState<LMSProgress | null>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
 
   useEffect(() => {
     fetchProgress();
@@ -40,6 +46,39 @@ const StudentLMS = () => {
       setProgress(data || []);
     }
     setLoading(false);
+  };
+
+  const openUnitDetails = (unit: LMSProgress) => {
+    setSelectedUnit(unit);
+    setDialogOpen(true);
+  };
+
+  const closeDialog = () => {
+    setDialogOpen(false);
+    setSelectedUnit(null);
+  };
+
+  // Helper function to extract unit name, skill type, and comments from stored format
+  const extractUnitInfo = (unitName: string) => {
+    let name = unitName;
+    let skillType = 'Reading & Writing';
+    let comments = '';
+    
+    if (unitName.includes('|||SKILL:')) {
+      const skillParts = unitName.split('|||SKILL:');
+      name = skillParts[0];
+      const skillAndComments = skillParts[1] || '';
+      
+      if (skillAndComments.includes('|||COMMENTS:')) {
+        const commentParts = skillAndComments.split('|||COMMENTS:');
+        skillType = commentParts[0] || 'Reading & Writing';
+        comments = commentParts[1] || '';
+      } else {
+        skillType = skillAndComments || 'Reading & Writing';
+      }
+    }
+    
+    return { name, skillType, comments };
   };
 
   const totalPoints = progress.reduce((sum, p) => sum + p.points, 0);
@@ -115,10 +154,14 @@ const StudentLMS = () => {
         ) : (
           <div className="space-y-4">
             {progress.map((unit) => (
-              <Card key={unit.id}>
+              <Card 
+                key={unit.id} 
+                className="cursor-pointer hover:shadow-lg hover:border-primary/50 transition-all duration-200"
+                onClick={() => openUnitDetails(unit)}
+              >
                 <CardContent className="flex items-center justify-between py-4">
-                  <div className="flex items-center gap-4">
-                    <div className={`w-10 h-10 rounded-full flex items-center justify-center ${
+                  <div className="flex items-center gap-4 flex-1">
+                    <div className={`w-10 h-10 rounded-full flex items-center justify-center flex-shrink-0 ${
                       unit.is_completed ? 'bg-green-500/10' : 'bg-muted'
                     }`}>
                       {unit.is_completed ? (
@@ -127,11 +170,21 @@ const StudentLMS = () => {
                         <Clock className="h-5 w-5 text-muted-foreground" />
                       )}
                     </div>
-                    <div>
-                      <p className="font-medium">{unit.unit_name}</p>
-                      <p className="text-sm text-muted-foreground">
-                        {unit.is_completed ? 'Completed' : 'In Progress'}
-                      </p>
+                    <div className="flex-1">
+                      {(() => {
+                        const { name, skillType } = extractUnitInfo(unit.unit_name);
+                        return (
+                          <>
+                            <p className="font-medium">{name}</p>
+                            <p className="text-sm text-muted-foreground">
+                              {skillType}
+                            </p>
+                            <p className="text-xs text-muted-foreground mt-1">
+                              {unit.is_completed ? 'Completed' : 'In Progress'}
+                            </p>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
                   <div className="flex items-center gap-4">
@@ -148,6 +201,91 @@ const StudentLMS = () => {
             ))}
           </div>
         )}
+
+        {/* Unit Details Dialog */}
+        <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle className="text-lg">
+                {selectedUnit && extractUnitInfo(selectedUnit.unit_name).name}
+              </DialogTitle>
+              <DialogDescription>
+                View your learning progress details
+              </DialogDescription>
+            </DialogHeader>
+            
+            {selectedUnit && (
+              <>
+                <div className="space-y-4 py-4">
+                  {/* Skill Type */}
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium">Skill Type</p>
+                    <Badge className="w-fit">{extractUnitInfo(selectedUnit.unit_name).skillType}</Badge>
+                  </div>
+
+                  {/* Status */}
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium">Status</p>
+                    <Badge variant={selectedUnit.is_completed ? 'default' : 'secondary'}>
+                      {selectedUnit.is_completed ? (
+                        <><CheckCircle className="w-3 h-3 mr-1" /> Completed</>
+                      ) : (
+                        <><Clock className="w-3 h-3 mr-1" /> In Progress</>
+                      )}
+                    </Badge>
+                  </div>
+
+                  {/* Points */}
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium">Points Earned</p>
+                    <p className="text-3xl font-bold text-primary">{selectedUnit.points}</p>
+                  </div>
+
+                  {/* Last Updated */}
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium">Last Updated</p>
+                    <p className="text-sm text-muted-foreground">
+                      {new Date(selectedUnit.updated_at).toLocaleDateString('en-US', {
+                        year: 'numeric',
+                        month: 'short',
+                        day: 'numeric'
+                      })}
+                    </p>
+                  </div>
+
+                  {/* Comments */}
+                  {extractUnitInfo(selectedUnit.unit_name).comments && (
+                    <div className="space-y-2 pt-2 border-t">
+                      <p className="text-sm font-medium">Teacher's Comments</p>
+                      <div className="p-3 bg-muted/50 rounded-lg border">
+                        <p className="text-sm text-foreground whitespace-pre-wrap">
+                          {extractUnitInfo(selectedUnit.unit_name).comments}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Progress Indicator */}
+                  <div className="space-y-2 pt-2 border-t">
+                    <p className="text-sm font-medium">Progress</p>
+                    <div className="flex items-center gap-3">
+                      <Progress value={selectedUnit.is_completed ? 100 : 50} className="flex-1" />
+                      <span className="text-sm font-medium text-muted-foreground">
+                        {selectedUnit.is_completed ? '100%' : '50%'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            <div className="pt-4 border-t">
+              <Button onClick={closeDialog} className="w-full">
+                Close
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
       </div>
     </StudentLayout>
   );

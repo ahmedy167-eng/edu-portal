@@ -1,6 +1,5 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth, isNetworkError } from '@/hooks/useAuth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -8,6 +7,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Shield, Loader2, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { z } from 'zod';
+import { logLoginSuccess, logLoginFailure } from '@/lib/auditLogger';
+
+import { signInWithEmailAndPassword } from 'firebase/auth';
+import { auth } from '@/integrations/firebase/client';
 
 const loginSchema = z.object({
   email: z.string().email('Invalid email address'),
@@ -22,44 +25,43 @@ export default function AdminLogin() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showRetryButton, setShowRetryButton] = useState(false);
-  
-  const { signIn, user } = useAuth();
+
   const navigate = useNavigate();
 
-  useEffect(() => {
-    if (user) {
-      navigate('/admin', { replace: true });
-    }
-  }, [user, navigate]);
+  const firebaseLogin = async (attempt = 0): Promise<void> => {
+    try {
+      const userCredential = await signInWithEmailAndPassword(auth, email, password);
 
-  const handleLoginWithRetry = async (attempt = 0): Promise<void> => {
-    const { error } = await signIn(email, password);
-    
-    if (error) {
-      if (isNetworkError(error) && attempt < MAX_RETRIES) {
+      await logLoginSuccess(userCredential.user.uid, email);
+
+      toast.success('Welcome, Administrator!');
+      setShowRetryButton(false);
+      navigate('/admin');
+
+    } catch (error: any) {
+
+      if (attempt < MAX_RETRIES) {
         toast.info(`Connection issue. Retrying... (${attempt + 1}/${MAX_RETRIES})`);
         await new Promise(r => setTimeout(r, RETRY_DELAY_MS * (attempt + 1)));
-        return handleLoginWithRetry(attempt + 1);
+        return firebaseLogin(attempt + 1);
       }
-      
-      if (error.message.includes('Network error') || isNetworkError(error)) {
+
+      await logLoginFailure(email, error.message || 'Login failed');
+
+      if (error.code === 'auth/invalid-credential') {
+        toast.error('Invalid email or password.');
+      } else if (error.code === 'auth/network-request-failed') {
         setShowRetryButton(true);
-        toast.error('Unable to connect. Please check your internet and try again.');
-      } else if (error.message.includes('Invalid login credentials')) {
-        toast.error('Invalid email or password. Please try again.');
+        toast.error('Network error. Please check connection.');
       } else {
         toast.error(error.message);
       }
-    } else {
-      setShowRetryButton(false);
-      toast.success('Welcome, Administrator!');
-      navigate('/admin');
     }
   };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    
+
     const validation = loginSchema.safeParse({ email, password });
     if (!validation.success) {
       toast.error(validation.error.errors[0].message);
@@ -67,14 +69,14 @@ export default function AdminLogin() {
     }
 
     setIsLoading(true);
-    await handleLoginWithRetry(0);
+    await firebaseLogin(0);
     setIsLoading(false);
   };
 
   const handleRetry = async () => {
     setShowRetryButton(false);
     setIsLoading(true);
-    await handleLoginWithRetry(0);
+    await firebaseLogin(0);
     setIsLoading(false);
   };
 
@@ -92,19 +94,33 @@ export default function AdminLogin() {
         <CardContent>
           <form onSubmit={handleLogin} className="space-y-4">
             <div className="space-y-2">
-              <Label htmlFor="email">Email</Label>
-              <Input id="email" type="email" placeholder="admin@example.com" value={email} onChange={(e) => setEmail(e.target.value)} required />
+              <Label>Email</Label>
+              <Input
+                type="email"
+                placeholder="admin@example.com"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
             </div>
+
             <div className="space-y-2">
-              <Label htmlFor="password">Password</Label>
-              <Input id="password" type="password" placeholder="••••••••" value={password} onChange={(e) => setPassword(e.target.value)} required />
+              <Label>Password</Label>
+              <Input
+                type="password"
+                placeholder="••••••••"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
             </div>
+
             <Button type="submit" className="w-full" disabled={isLoading}>
               {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
               Sign In as Admin
             </Button>
           </form>
-          
+
           {showRetryButton && (
             <div className="mt-4 p-3 bg-destructive/10 rounded-lg border border-destructive/20">
               <p className="text-sm text-muted-foreground mb-2 text-center">
@@ -116,7 +132,7 @@ export default function AdminLogin() {
               </Button>
             </div>
           )}
-          
+
           <div className="mt-4 text-center">
             <a href="/auth" className="text-sm text-muted-foreground hover:text-primary transition-colors">
               ← Back to regular login

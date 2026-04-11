@@ -1,9 +1,18 @@
 import { ReactNode, useState } from 'react';
-import { Navigate, NavLink as RouterNavLink, useLocation } from 'react-router-dom';
+import { Navigate, NavLink as RouterNavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useStudentAuth } from '@/hooks/useStudentAuth';
+import { useStudentMessages } from '@/hooks/useStudentMessages';
 import { Button } from '@/components/ui/button';
 import { ThemeToggle } from '@/components/ThemeToggle';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
+import { StudentMessagesDialog } from '@/components/student/StudentMessagesDialog';
+import { MessageAdminDialog } from '@/components/student/MessageAdminDialog';
 import { 
   LayoutDashboard, 
   ClipboardList, 
@@ -22,7 +31,6 @@ interface StudentLayoutProps {
 
 const navItems = [
   { title: 'Dashboard', url: '/student-portal', icon: LayoutDashboard },
-  { title: 'Chat', url: '/student-portal/chat', icon: MessageCircle },
   { title: 'Quizzes', url: '/student-portal/quizzes', icon: ClipboardList },
   { title: 'LMS Updates', url: '/student-portal/lms', icon: BookOpen },
   { title: 'CA Projects', url: '/student-portal/ca-projects', icon: FolderOpen },
@@ -31,7 +39,17 @@ const navItems = [
 export function StudentLayout({ children }: StudentLayoutProps) {
   const { student, loading, signOut } = useStudentAuth();
   const [collapsed, setCollapsed] = useState(false);
+  const [messagesOpen, setMessagesOpen] = useState(false);
+  const [composeOpen, setComposeOpen] = useState(false);
   const location = useLocation();
+  const navigate = useNavigate();
+  const {
+    messages,
+    unreadCount,
+    loading: messagesLoading,
+    markAsRead,
+    markAllAsRead,
+  } = useStudentMessages(student?.id);
 
   if (loading) {
     return (
@@ -46,7 +64,18 @@ export function StudentLayout({ children }: StudentLayoutProps) {
   }
 
   return (
-    <div className="flex min-h-screen w-full bg-background">
+    <>
+      <StudentMessagesDialog
+        open={messagesOpen}
+        onOpenChange={setMessagesOpen}
+        messages={messages}
+        unreadCount={unreadCount}
+        loading={messagesLoading}
+        onMarkAsRead={markAsRead}
+        onMarkAllAsRead={markAllAsRead}
+      />
+      <MessageAdminDialog open={composeOpen} onOpenChange={setComposeOpen} />
+      <div className="flex min-h-screen w-full bg-background">
       {/* Sidebar */}
       <aside 
         className={cn(
@@ -57,8 +86,8 @@ export function StudentLayout({ children }: StudentLayoutProps) {
         {/* Logo */}
         <div className="flex items-center justify-between p-4 border-b border-border">
           <div className={cn("flex items-center gap-2", collapsed && "justify-center w-full")}>
-            <div className="w-8 h-8 bg-primary rounded-lg flex items-center justify-center transition-transform duration-300 hover:rotate-12">
-              <GraduationCap className="w-5 h-5 text-primary-foreground" />
+            <div className="w-11 h-11 bg-primary rounded-lg flex items-center justify-center transition-transform duration-300 hover:rotate-12">
+              <GraduationCap className="w-7 h-7 text-primary-foreground" />
             </div>
             {!collapsed && <span className="font-semibold text-foreground">Student Portal</span>}
           </div>
@@ -117,6 +146,41 @@ export function StudentLayout({ children }: StudentLayoutProps) {
               </RouterNavLink>
             );
           })}
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                className={cn(
+                  "w-full justify-between px-3 py-2.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground",
+                  collapsed && "justify-center px-2"
+                )}
+              >
+                <span className={cn("flex items-center gap-3", collapsed && "justify-center")}>
+                  <MessageCircle className="h-5 w-5 flex-shrink-0" />
+                  {!collapsed && <span>Messages</span>}
+                </span>
+                {!collapsed && (
+                  <span
+                    className={cn(
+                      "min-w-5 rounded-full bg-destructive px-1.5 py-0.5 text-center text-[10px] font-semibold text-destructive-foreground",
+                      unreadCount === 0 && "bg-muted text-muted-foreground"
+                    )}
+                  >
+                    {unreadCount > 0 ? (unreadCount > 9 ? '9+' : unreadCount) : '0'}
+                  </span>
+                )}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align={collapsed ? "center" : "end"} side="right" className="w-52">
+              <DropdownMenuItem onClick={() => setMessagesOpen(true)}>
+                Inbox {unreadCount > 0 ? `(${unreadCount})` : ''}
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => setComposeOpen(true)}>
+                Send Message
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </nav>
 
         {/* Theme toggle and Logout */}
@@ -126,7 +190,10 @@ export function StudentLayout({ children }: StudentLayoutProps) {
           </div>
           <Button
             variant="ghost"
-            onClick={signOut}
+            onClick={async () => {
+              await signOut();
+              navigate('/student-login', { replace: true });
+            }}
             className={cn(
               "w-full flex items-center gap-3 text-muted-foreground hover:text-destructive transition-colors",
               collapsed && "justify-center"
@@ -142,6 +209,7 @@ export function StudentLayout({ children }: StudentLayoutProps) {
       <main className="flex-1 overflow-auto">
         {children}
       </main>
-    </div>
+      </div>
+    </>
   );
 }

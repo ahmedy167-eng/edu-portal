@@ -2,12 +2,11 @@ import React, { lazy, Suspense } from "react";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import { HashRouter, Routes, Route } from "react-router-dom";
 import { AuthProvider } from "@/hooks/useAuth";
 import { PermissionsProvider } from "@/hooks/usePermissions";
 import { StudentAuthProvider } from "@/hooks/useStudentAuth";
 import { ThemeProvider } from "@/components/ThemeProvider";
-import { Clock } from "@/components/Clock";
 
 // Lazy load all route components for code splitting
 const Index = lazy(() => import("./pages/Index"));
@@ -35,7 +34,20 @@ const StudentCAProjects = lazy(() => import("./pages/student/StudentCAProjects")
 const StaffChat = lazy(() => import("./pages/StaffChat"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 1000 * 60 * 5,
+      gcTime: 1000 * 60 * 10,
+      retry: 1,
+      refetchOnWindowFocus: false,
+      refetchOnMount: false,
+    },
+    mutations: {
+      retry: 1,
+    },
+  },
+});
 
 const PageLoader = () => (
   <div className="flex min-h-screen items-center justify-center bg-background">
@@ -43,7 +55,25 @@ const PageLoader = () => (
   </div>
 );
 
-// Always show the clock at the top-center for all pages (including login)
+// ✅ NEW: Global Header with Logo
+const Header = () => (
+  <div
+    style={{
+      width: "100%",
+      padding: "15px 20px",
+      display: "flex",
+      alignItems: "center",
+      borderBottom: "1px solid #1f2937",
+      backgroundColor: "#0f172a",
+    }}
+  >
+    <img
+      src="/logo.png"
+      alt="EduPortal Logo"
+      style={{ height: "45px" }}
+    />
+  </div>
+);
 
 function App() {
   return (
@@ -53,10 +83,13 @@ function App() {
           <StudentAuthProvider>
             <TooltipProvider>
               <Sonner />
-              <BrowserRouter>
+              <HashRouter>
                 <PermissionsProvider>
                   <Suspense fallback={<PageLoader />}>
-                    {/* Clock removed from global top-center placement per request */}
+
+                    {/* ✅ NEW HEADER ADDED HERE */}
+                    <Header />
+
                     <Routes>
                       <Route path="/" element={<Index />} />
                       <Route path="/auth" element={<Auth />} />
@@ -84,9 +117,10 @@ function App() {
                       <Route path="/staff-chat" element={<StaffChat />} />
                       <Route path="*" element={<NotFound />} />
                     </Routes>
+
                   </Suspense>
                 </PermissionsProvider>
-              </BrowserRouter>
+              </HashRouter>
             </TooltipProvider>
           </StudentAuthProvider>
         </AuthProvider>

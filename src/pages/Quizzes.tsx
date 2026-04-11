@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, ReactNode } from 'react';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
@@ -14,10 +14,11 @@ import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
  import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
- import { Plus, Trash2, Edit, ClipboardList, Loader2, CheckCircle, HelpCircle, BookOpen, Users, BarChart3, XCircle, ChevronDown, ChevronUp } from 'lucide-react';
+ import { Plus, Trash2, Edit, ClipboardList, Loader2, CheckCircle, HelpCircle, BookOpen, Users, BarChart3, XCircle, ChevronDown, ChevronUp, Upload, Brain, Sparkles, Settings2, Target, Trophy, Wand2, FileText, Clock3, SlidersHorizontal } from 'lucide-react';
  import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
  import { Progress } from '@/components/ui/progress';
 import { toast } from 'sonner';
+import { PDFQuizUpload } from '@/components/PDFQuizUpload';
 
 interface Section {
   id: string;
@@ -36,6 +37,7 @@ interface Quiz {
   title: string;
   description: string | null;
   is_active: boolean;
+  duration_minutes: number | null;
   created_at: string;
   sections?: Section;
 }
@@ -53,7 +55,7 @@ interface QuizQuestion {
    explanation: string | null;
  }
  
- interface StudentQuizSubmission {
+interface StudentQuizSubmission {
    student_id: string;
    student_name: string;
    student_number: string;
@@ -71,6 +73,65 @@ interface QuizQuestion {
    }[];
 }
 
+const QUIZ_DURATION_MARKER = '|||DURATION:';
+
+const cleanQuizDescription = (description: string | null) => {
+  if (!description) return '';
+  return description.split(QUIZ_DURATION_MARKER)[0].trim();
+};
+
+const encodeQuizDescription = (description: string, durationMinutes: number) => {
+  const cleanDescription = cleanQuizDescription(description);
+  return `${cleanDescription}${QUIZ_DURATION_MARKER}${durationMinutes}`;
+};
+
+type QuizType = 'Practice' | 'Exam' | 'Challenge' | 'Adaptive';
+type QuizDifficulty = 'Easy' | 'Medium' | 'Hard' | 'Mixed';
+type SkillFocus = 'Vocabulary' | 'Grammar' | 'Reading' | 'Writing' | 'Speaking';
+type QuizSource = 'Manual' | 'PDF' | 'AI Topic' | 'Previous Quiz';
+type AttemptsAllowed = '1' | '3' | 'Unlimited';
+type StudentTarget = 'All Students' | 'Weak Students' | 'Custom Group';
+type FeedbackType = 'Score Only' | 'Basic Feedback' | 'AI Detailed Feedback';
+type LearningOutcome = 'Vocabulary Mastery' | 'Grammar Accuracy' | 'Reading Comprehension';
+
+const skillFocusOptions: SkillFocus[] = ['Vocabulary', 'Grammar', 'Reading', 'Writing', 'Speaking'];
+const quizTypeOptions: QuizType[] = ['Practice', 'Exam', 'Challenge', 'Adaptive'];
+const difficultyOptions: QuizDifficulty[] = ['Easy', 'Medium', 'Hard', 'Mixed'];
+const quizSourceOptions: QuizSource[] = ['Manual', 'PDF', 'AI Topic', 'Previous Quiz'];
+const attemptsOptions: AttemptsAllowed[] = ['1', '3', 'Unlimited'];
+const targetOptions: StudentTarget[] = ['All Students', 'Weak Students', 'Custom Group'];
+const feedbackOptions: FeedbackType[] = ['Score Only', 'Basic Feedback', 'AI Detailed Feedback'];
+const learningOutcomeOptions: LearningOutcome[] = ['Vocabulary Mastery', 'Grammar Accuracy', 'Reading Comprehension'];
+
+function QuizBuilderSection({
+  icon: Icon,
+  title,
+  description,
+  children,
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  return (
+    <Card className="border-border/70 bg-card/95 shadow-sm">
+      <CardHeader className="pb-4">
+        <div className="flex items-start gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+            <Icon className="h-5 w-5" />
+          </div>
+          <div>
+            <CardTitle className="text-base">{title}</CardTitle>
+            <CardDescription className="mt-1">{description}</CardDescription>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">{children}</CardContent>
+    </Card>
+  );
+}
+
 const Quizzes = () => {
   const { user } = useAuth();
   const [sections, setSections] = useState<Section[]>([]);
@@ -80,6 +141,7 @@ const Quizzes = () => {
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
   const [loading, setLoading] = useState(true);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [pdfDialogOpen, setPdfDialogOpen] = useState(false);
   const [questionDialogOpen, setQuestionDialogOpen] = useState(false);
 
   // Form states
@@ -87,6 +149,25 @@ const Quizzes = () => {
   const [formDescription, setFormDescription] = useState('');
   const [formSectionId, setFormSectionId] = useState('');
   const [formIsActive, setFormIsActive] = useState(true);
+  const [formQuizType, setFormQuizType] = useState<QuizType>('Practice');
+  const [formDifficulty, setFormDifficulty] = useState<QuizDifficulty>('Medium');
+  const [formSkillFocus, setFormSkillFocus] = useState<SkillFocus[]>(['Reading']);
+  const [formGenerateWithAi, setFormGenerateWithAi] = useState(true);
+  const [formAiTopic, setFormAiTopic] = useState('');
+  const [formAiQuestionCount, setFormAiQuestionCount] = useState('10');
+  const [formAiDifficulty, setFormAiDifficulty] = useState<QuizDifficulty>('Mixed');
+  const [formQuizSource, setFormQuizSource] = useState<QuizSource>('AI Topic');
+  const [formTimeLimit, setFormTimeLimit] = useState('20');
+  const [formAttemptsAllowed, setFormAttemptsAllowed] = useState<AttemptsAllowed>('3');
+  const [formShuffleQuestions, setFormShuffleQuestions] = useState(true);
+  const [formShuffleAnswers, setFormShuffleAnswers] = useState(true);
+  const [formTargetSelection, setFormTargetSelection] = useState<StudentTarget>('All Students');
+  const [formFeedbackType, setFormFeedbackType] = useState<FeedbackType>('AI Detailed Feedback');
+  const [formLearningOutcome, setFormLearningOutcome] = useState<LearningOutcome>('Reading Comprehension');
+  const [formRewardXp, setFormRewardXp] = useState(true);
+  const [formRewardLeaderboard, setFormRewardLeaderboard] = useState(false);
+  const [formRewardBadges, setFormRewardBadges] = useState(true);
+  const [formTeacherNotes, setFormTeacherNotes] = useState('');
   const [editingQuiz, setEditingQuiz] = useState<Quiz | null>(null);
 
   // Question form states
@@ -104,7 +185,32 @@ const Quizzes = () => {
    const [resultsDialogOpen, setResultsDialogOpen] = useState(false);
    const [resultsLoading, setResultsLoading] = useState(false);
    const [studentResults, setStudentResults] = useState<StudentQuizSubmission[]>([]);
-   const [expandedStudent, setExpandedStudent] = useState<string | null>(null);
+  const [expandedStudent, setExpandedStudent] = useState<string | null>(null);
+
+  const buildQuizPayload = () => {
+    const durationMinutes = Math.max(1, parseInt(formTimeLimit, 10) || 30);
+
+    return {
+      user_id: user?.id,
+      section_id: formSectionId,
+      title: formTitle.trim(),
+      description: encodeQuizDescription(formDescription, durationMinutes),
+      is_active: formIsActive,
+      duration_minutes: durationMinutes,
+    };
+  };
+
+  const buildLegacyQuizPayload = () => {
+    const fullPayload = buildQuizPayload();
+
+    return {
+      user_id: fullPayload.user_id,
+      section_id: fullPayload.section_id,
+      title: fullPayload.title,
+      description: fullPayload.description,
+      is_active: fullPayload.is_active,
+    };
+  };
 
   useEffect(() => {
     fetchData();
@@ -265,18 +371,26 @@ const Quizzes = () => {
       return;
     }
 
-    const { error } = await supabase
+    const quizPayload = buildQuizPayload();
+    const legacyQuizPayload = buildLegacyQuizPayload();
+
+    let { error } = await supabase
       .from('quizzes')
       .insert({
         user_id: user.id,
-        section_id: formSectionId,
-        title: formTitle.trim(),
-        description: formDescription.trim() || null,
-        is_active: formIsActive,
+        ...quizPayload,
       });
 
     if (error) {
-      toast.error('Failed to create quiz');
+      ({ error } = await supabase
+        .from('quizzes')
+        .insert({
+          ...legacyQuizPayload,
+        }));
+    }
+
+    if (error) {
+      toast.error(error.message || 'Failed to create quiz');
     } else {
       toast.success('Quiz created successfully');
       resetForm();
@@ -291,18 +405,23 @@ const Quizzes = () => {
       return;
     }
 
-    const { error } = await supabase
+    const quizPayload = buildQuizPayload();
+    const legacyQuizPayload = buildLegacyQuizPayload();
+
+    let { error } = await supabase
       .from('quizzes')
-      .update({
-        section_id: formSectionId,
-        title: formTitle.trim(),
-        description: formDescription.trim() || null,
-        is_active: formIsActive,
-      })
+      .update(quizPayload)
       .eq('id', editingQuiz.id);
 
     if (error) {
-      toast.error('Failed to update quiz');
+      ({ error } = await supabase
+        .from('quizzes')
+        .update(legacyQuizPayload)
+        .eq('id', editingQuiz.id));
+    }
+
+    if (error) {
+      toast.error(error.message || 'Failed to update quiz');
     } else {
       toast.success('Quiz updated successfully');
       resetForm();
@@ -412,6 +531,25 @@ const Quizzes = () => {
     setFormDescription('');
     setFormSectionId('');
     setFormIsActive(true);
+    setFormQuizType('Practice');
+    setFormDifficulty('Medium');
+    setFormSkillFocus(['Reading']);
+    setFormGenerateWithAi(true);
+    setFormAiTopic('');
+    setFormAiQuestionCount('10');
+    setFormAiDifficulty('Mixed');
+    setFormQuizSource('AI Topic');
+    setFormTimeLimit('20');
+    setFormAttemptsAllowed('3');
+    setFormShuffleQuestions(true);
+    setFormShuffleAnswers(true);
+    setFormTargetSelection('All Students');
+    setFormFeedbackType('AI Detailed Feedback');
+    setFormLearningOutcome('Reading Comprehension');
+    setFormRewardXp(true);
+    setFormRewardLeaderboard(false);
+    setFormRewardBadges(true);
+    setFormTeacherNotes('');
     setEditingQuiz(null);
   };
 
@@ -430,9 +568,28 @@ const Quizzes = () => {
   const openEditQuiz = (quiz: Quiz) => {
     setEditingQuiz(quiz);
     setFormTitle(quiz.title);
-    setFormDescription(quiz.description || '');
+    setFormDescription(cleanQuizDescription(quiz.description));
     setFormSectionId(quiz.section_id);
     setFormIsActive(quiz.is_active);
+    setFormQuizType('Practice');
+    setFormDifficulty('Medium');
+    setFormSkillFocus(['Reading']);
+    setFormGenerateWithAi(false);
+    setFormAiTopic('');
+    setFormAiQuestionCount('10');
+    setFormAiDifficulty('Mixed');
+    setFormQuizSource('Manual');
+    setFormTimeLimit(String(quiz.duration_minutes || 30));
+    setFormAttemptsAllowed('3');
+    setFormShuffleQuestions(true);
+    setFormShuffleAnswers(true);
+    setFormTargetSelection('All Students');
+    setFormFeedbackType('Basic Feedback');
+    setFormLearningOutcome('Reading Comprehension');
+    setFormRewardXp(true);
+    setFormRewardLeaderboard(false);
+    setFormRewardBadges(true);
+    setFormTeacherNotes('');
     setDialogOpen(true);
   };
 
@@ -452,6 +609,12 @@ const Quizzes = () => {
   const selectQuiz = (quiz: Quiz) => {
     setSelectedQuiz(quiz);
     fetchQuestions(quiz.id);
+  };
+
+  const toggleSkillFocus = (skill: SkillFocus) => {
+    setFormSkillFocus((current) =>
+      current.includes(skill) ? current.filter((item) => item !== skill) : [...current, skill]
+    );
   };
 
   if (loading) {
@@ -486,53 +649,438 @@ const Quizzes = () => {
                 Create Quiz
               </Button>
             </DialogTrigger>
-            <DialogContent className="sm:max-w-md">
+            <DialogContent className="max-h-[92vh] overflow-y-auto border-border/70 bg-background/95 shadow-2xl backdrop-blur sm:max-w-5xl">
               <DialogHeader>
-                <DialogTitle>{editingQuiz ? 'Edit Quiz' : 'Create New Quiz'}</DialogTitle>
+                <DialogTitle className="flex items-center gap-2 text-2xl">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+                    <Sparkles className="h-5 w-5" />
+                  </div>
+                  {editingQuiz ? 'Edit Intelligent Quiz' : 'Create Intelligent Quiz'}
+                </DialogTitle>
                 <DialogDescription>
-                  {editingQuiz ? 'Update quiz details' : 'Add a new quiz for your students'}
+                  Build an AI-powered quiz experience for EduPortal with adaptive settings, learning targets, and engagement controls.
                 </DialogDescription>
               </DialogHeader>
-              <div className="space-y-4 pt-4">
-                <div className="space-y-2">
-                  <Label>Section *</Label>
-                  <Select value={formSectionId} onValueChange={setFormSectionId}>
-                    <SelectTrigger>
-                      <SelectValue placeholder="Select a section" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {sections.map((section) => (
-                        <SelectItem key={section.id} value={section.id}>
-                          {section.name} {section.section_number && `(${section.section_number})`} - {sectionStudentCounts[section.id] || 0} students
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    Only students assigned to this section will see the quiz
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <Label>Title *</Label>
-                  <Input value={formTitle} onChange={(e) => setFormTitle(e.target.value)} placeholder="Enter quiz title" />
-                </div>
-                <div className="space-y-2">
-                  <Label>Description</Label>
-                  <Textarea value={formDescription} onChange={(e) => setFormDescription(e.target.value)} placeholder="Optional description" rows={3} />
-                </div>
-                <div className="flex items-center justify-between py-2 px-3 bg-muted/50 rounded-lg">
-                  <div className="space-y-0.5">
-                    <Label>Active Status</Label>
-                    <p className="text-xs text-muted-foreground">Visible to students</p>
+              <div className="space-y-5 pt-4">
+                <div className="grid gap-5 xl:grid-cols-[1.4fr_0.8fr]">
+                  <div className="space-y-5">
+                    <QuizBuilderSection
+                      icon={FileText}
+                      title="Basic Information"
+                      description="Define the core identity of this quiz and where it belongs."
+                    >
+                      <div className="grid gap-4 md:grid-cols-2">
+                        <div className="space-y-2">
+                          <Label>Section or Class *</Label>
+                          <Select value={formSectionId} onValueChange={setFormSectionId}>
+                            <SelectTrigger>
+                              <SelectValue placeholder="Select a section" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {sections.map((section) => (
+                                <SelectItem key={section.id} value={section.id}>
+                                  {section.name} {section.section_number && `(${section.section_number})`} - {sectionStudentCounts[section.id] || 0} students
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Quiz title *</Label>
+                          <Input value={formTitle} onChange={(e) => setFormTitle(e.target.value)} placeholder="Example: Unit 4 Reading Sprint" />
+                        </div>
+                      </div>
+                      <div className="space-y-2">
+                        <Label>Description</Label>
+                        <Textarea
+                          value={formDescription}
+                          onChange={(e) => setFormDescription(e.target.value)}
+                          placeholder="Give students context, expectations, or success criteria."
+                          rows={4}
+                        />
+                      </div>
+                    </QuizBuilderSection>
+
+                    <QuizBuilderSection
+                      icon={Settings2}
+                      title="Quiz Settings"
+                      description="Set the instructional mode, difficulty profile, and skill emphasis."
+                    >
+                      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        <div className="space-y-2">
+                          <Label>Quiz type</Label>
+                          <Select value={formQuizType} onValueChange={(value: QuizType) => setFormQuizType(value)}>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {quizTypeOptions.map((option) => (
+                                <SelectItem key={option} value={option}>{option}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Difficulty</Label>
+                          <Select value={formDifficulty} onValueChange={(value: QuizDifficulty) => setFormDifficulty(value)}>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {difficultyOptions.map((option) => (
+                                <SelectItem key={option} value={option}>{option}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Source</Label>
+                          <Select value={formQuizSource} onValueChange={(value: QuizSource) => setFormQuizSource(value)}>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {quizSourceOptions.map((option) => (
+                                <SelectItem key={option} value={option}>{option}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                      <div className="space-y-2">
+                        <Label>Skill focus</Label>
+                        <div className="flex flex-wrap gap-2">
+                          {skillFocusOptions.map((skill) => (
+                            <Button
+                              key={skill}
+                              type="button"
+                              variant={formSkillFocus.includes(skill) ? 'default' : 'outline'}
+                              className="rounded-full"
+                              onClick={() => toggleSkillFocus(skill)}
+                            >
+                              {skill}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    </QuizBuilderSection>
+
+                    <QuizBuilderSection
+                      icon={Brain}
+                      title="AI Features"
+                      description="Turn on AI generation for intelligent topic-based quiz drafting."
+                    >
+                      <div className="flex items-center justify-between rounded-2xl border bg-muted/30 px-4 py-3">
+                        <div>
+                          <p className="font-medium text-foreground">Generate with AI</p>
+                          <p className="text-sm text-muted-foreground">Let EduPortal prepare a structured first draft.</p>
+                        </div>
+                        <Switch checked={formGenerateWithAi} onCheckedChange={setFormGenerateWithAi} />
+                      </div>
+                      <div className="grid gap-4 md:grid-cols-2">
+                        <div className="space-y-2">
+                          <Label>Quiz source</Label>
+                          <Select value={formQuizSource} onValueChange={(value: QuizSource) => setFormQuizSource(value)}>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {quizSourceOptions.map((option) => (
+                                <SelectItem key={option} value={option}>{option}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="rounded-2xl border border-dashed bg-background px-4 py-3 text-sm text-muted-foreground">
+                          {formQuizSource === 'AI Topic' && 'Ideal for generating a fresh quiz from a teaching objective or topic.'}
+                          {formQuizSource === 'PDF' && 'Use uploaded material as the content source, then refine questions manually.'}
+                          {formQuizSource === 'Manual' && 'Build every question yourself with full control over the quiz structure.'}
+                          {formQuizSource === 'Previous Quiz' && 'Reuse a past quiz pattern and refresh it with new prompts or content.'}
+                        </div>
+                      </div>
+                      {formGenerateWithAi && (
+                        <div className="grid gap-4 rounded-2xl border border-primary/15 bg-primary/5 p-4 md:grid-cols-3">
+                          <div className="space-y-2 md:col-span-3">
+                            <Label>Topic or prompt</Label>
+                            <Input
+                              value={formAiTopic}
+                              onChange={(e) => setFormAiTopic(e.target.value)}
+                              placeholder="Example: Identifying tone and inference in short reading passages"
+                            />
+                          </div>
+                          <div className="space-y-2">
+                            <Label>Number of questions</Label>
+                            <Input
+                              type="number"
+                              min="1"
+                              max="50"
+                              value={formAiQuestionCount}
+                              onChange={(e) => setFormAiQuestionCount(e.target.value)}
+                            />
+                          </div>
+                          <div className="space-y-2">
+                            <Label>AI difficulty</Label>
+                            <Select value={formAiDifficulty} onValueChange={(value: QuizDifficulty) => setFormAiDifficulty(value)}>
+                              <SelectTrigger>
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {difficultyOptions.map((option) => (
+                                  <SelectItem key={option} value={option}>{option}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                          <div className="rounded-2xl border bg-background px-4 py-3 text-sm text-muted-foreground">
+                            AI will balance question structure, pacing, and skill coverage before you fine-tune.
+                          </div>
+                        </div>
+                      )}
+                    </QuizBuilderSection>
+
+                    <QuizBuilderSection
+                      icon={SlidersHorizontal}
+                      title="Control Settings"
+                      description="Define pacing, attempts, and randomized delivery."
+                    >
+                      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        <div className="space-y-2">
+                          <Label>Time limit in minutes</Label>
+                          <Input type="number" min="0" value={formTimeLimit} onChange={(e) => setFormTimeLimit(e.target.value)} />
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Attempts allowed</Label>
+                          <Select value={formAttemptsAllowed} onValueChange={(value: AttemptsAllowed) => setFormAttemptsAllowed(value)}>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {attemptsOptions.map((option) => (
+                                <SelectItem key={option} value={option}>{option}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Publish status</Label>
+                          <div className="flex items-center justify-between rounded-2xl border bg-muted/30 px-4 py-3">
+                            <div>
+                              <p className="font-medium text-foreground">{formIsActive ? 'Live for students' : 'Draft mode'}</p>
+                              <p className="text-xs text-muted-foreground">Control when learners can access it.</p>
+                            </div>
+                            <Switch checked={formIsActive} onCheckedChange={setFormIsActive} />
+                          </div>
+                        </div>
+                      </div>
+                      <div className="grid gap-3 md:grid-cols-2">
+                        <div className="flex items-center justify-between rounded-2xl border bg-muted/20 px-4 py-3">
+                          <div>
+                            <p className="font-medium">Shuffle questions</p>
+                            <p className="text-xs text-muted-foreground">Randomize question order per attempt.</p>
+                          </div>
+                          <Switch checked={formShuffleQuestions} onCheckedChange={setFormShuffleQuestions} />
+                        </div>
+                        <div className="flex items-center justify-between rounded-2xl border bg-muted/20 px-4 py-3">
+                          <div>
+                            <p className="font-medium">Shuffle answers</p>
+                            <p className="text-xs text-muted-foreground">Randomize answer choices to reduce patterning.</p>
+                          </div>
+                          <Switch checked={formShuffleAnswers} onCheckedChange={setFormShuffleAnswers} />
+                        </div>
+                      </div>
+                    </QuizBuilderSection>
+
+                    <QuizBuilderSection
+                      icon={Target}
+                      title="Intelligence Features"
+                      description="Personalize who the quiz targets and what kind of feedback it returns."
+                    >
+                      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                        <div className="space-y-2">
+                          <Label>Target selection</Label>
+                          <Select value={formTargetSelection} onValueChange={(value: StudentTarget) => setFormTargetSelection(value)}>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {targetOptions.map((option) => (
+                                <SelectItem key={option} value={option}>{option}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Feedback type</Label>
+                          <Select value={formFeedbackType} onValueChange={(value: FeedbackType) => setFormFeedbackType(value)}>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {feedbackOptions.map((option) => (
+                                <SelectItem key={option} value={option}>{option}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-2">
+                          <Label>Learning outcome</Label>
+                          <Select value={formLearningOutcome} onValueChange={(value: LearningOutcome) => setFormLearningOutcome(value)}>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {learningOutcomeOptions.map((option) => (
+                                <SelectItem key={option} value={option}>{option}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                    </QuizBuilderSection>
+
+                    <QuizBuilderSection
+                      icon={Trophy}
+                      title="Engagement"
+                      description="Add reward loops to make the experience more motivating."
+                    >
+                      <div className="grid gap-3 md:grid-cols-3">
+                        <div className="flex items-center justify-between rounded-2xl border bg-muted/20 px-4 py-3">
+                          <div>
+                            <p className="font-medium">XP points</p>
+                            <p className="text-xs text-muted-foreground">Award progress points for completion.</p>
+                          </div>
+                          <Switch checked={formRewardXp} onCheckedChange={setFormRewardXp} />
+                        </div>
+                        <div className="flex items-center justify-between rounded-2xl border bg-muted/20 px-4 py-3">
+                          <div>
+                            <p className="font-medium">Leaderboard</p>
+                            <p className="text-xs text-muted-foreground">Show rank-based competition.</p>
+                          </div>
+                          <Switch checked={formRewardLeaderboard} onCheckedChange={setFormRewardLeaderboard} />
+                        </div>
+                        <div className="flex items-center justify-between rounded-2xl border bg-muted/20 px-4 py-3">
+                          <div>
+                            <p className="font-medium">Badges</p>
+                            <p className="text-xs text-muted-foreground">Reward mastery milestones visually.</p>
+                          </div>
+                          <Switch checked={formRewardBadges} onCheckedChange={setFormRewardBadges} />
+                        </div>
+                      </div>
+                    </QuizBuilderSection>
+
+                    <QuizBuilderSection
+                      icon={BookOpen}
+                      title="Additional"
+                      description="Teacher-only notes and internal planning details."
+                    >
+                      <div className="space-y-2">
+                        <Label>Teacher notes</Label>
+                        <Textarea
+                          value={formTeacherNotes}
+                          onChange={(e) => setFormTeacherNotes(e.target.value)}
+                          placeholder="Visible only to teachers. Add reminders, rubric notes, or AI prompt guidance."
+                          rows={4}
+                        />
+                      </div>
+                    </QuizBuilderSection>
                   </div>
-                  <Switch checked={formIsActive} onCheckedChange={setFormIsActive} />
+
+                  <div className="space-y-5">
+                    <Card className="border-primary/15 bg-gradient-to-br from-primary/10 via-background to-background shadow-sm">
+                      <CardHeader>
+                        <div className="flex items-center gap-3">
+                          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-sm">
+                            <Wand2 className="h-5 w-5" />
+                          </div>
+                          <div>
+                            <CardTitle className="text-base">Intelligent Quiz Preview</CardTitle>
+                            <CardDescription>See the learning blueprint before you publish.</CardDescription>
+                          </div>
+                        </div>
+                      </CardHeader>
+                      <CardContent className="space-y-4 text-sm">
+                        <div className="rounded-2xl border bg-background/80 p-4">
+                          <p className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Audience</p>
+                          <p className="mt-2 font-medium text-foreground">
+                            {sections.find((section) => section.id === formSectionId)?.name || 'Choose a section'}
+                          </p>
+                        </div>
+                        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
+                          <div className="rounded-2xl border bg-background/80 p-4">
+                            <p className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Quiz profile</p>
+                            <p className="mt-2 font-medium text-foreground">{formQuizType} • {formDifficulty}</p>
+                          </div>
+                          <div className="rounded-2xl border bg-background/80 p-4">
+                            <p className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Feedback</p>
+                            <p className="mt-2 font-medium text-foreground">{formFeedbackType}</p>
+                          </div>
+                          <div className="rounded-2xl border bg-background/80 p-4">
+                            <p className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Outcome</p>
+                            <p className="mt-2 font-medium text-foreground">{formLearningOutcome}</p>
+                          </div>
+                        </div>
+                        <div className="rounded-2xl border bg-background/80 p-4">
+                          <p className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Skill stack</p>
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            {formSkillFocus.length > 0 ? formSkillFocus.map((skill) => (
+                              <Badge key={skill} variant="secondary" className="rounded-full px-3 py-1">
+                                {skill}
+                              </Badge>
+                            )) : (
+                              <span className="text-muted-foreground">Select at least one skill focus</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="rounded-2xl border bg-background/80 p-4">
+                          <div className="flex items-center gap-2">
+                            <Clock3 className="h-4 w-4 text-primary" />
+                            <p className="font-medium text-foreground">Control Summary</p>
+                          </div>
+                          <ul className="mt-3 space-y-2 text-muted-foreground">
+                            <li>Time limit: {formTimeLimit || '0'} minutes</li>
+                            <li>Attempts: {formAttemptsAllowed}</li>
+                            <li>Shuffle questions: {formShuffleQuestions ? 'On' : 'Off'}</li>
+                            <li>Shuffle answers: {formShuffleAnswers ? 'On' : 'Off'}</li>
+                          </ul>
+                        </div>
+                        {formGenerateWithAi && (
+                          <div className="rounded-2xl border border-primary/20 bg-primary/5 p-4">
+                            <p className="font-medium text-foreground">AI drafting enabled</p>
+                            <p className="mt-2 text-sm text-muted-foreground">
+                              EduPortal will use{formAiTopic ? ` "${formAiTopic}"` : ' your topic prompt'} to generate
+                              {` ${formAiQuestionCount || '0'} `}
+                              questions at {formAiDifficulty.toLowerCase()} difficulty.
+                            </p>
+                          </div>
+                        )}
+                      </CardContent>
+                    </Card>
+                  </div>
                 </div>
-                <Button onClick={editingQuiz ? handleUpdateQuiz : handleCreateQuiz} className="w-full">
-                  {editingQuiz ? 'Update Quiz' : 'Create Quiz'}
-                </Button>
+
+                <div className="sticky bottom-0 z-10 flex items-center justify-between gap-4 rounded-2xl border bg-background/95 px-4 py-4 shadow-lg backdrop-blur">
+                  <div>
+                    <p className="font-medium text-foreground">Premium AI-powered quiz builder</p>
+                    <p className="text-sm text-muted-foreground">Create a smarter quiz experience for your students in one step.</p>
+                  </div>
+                  <Button onClick={editingQuiz ? handleUpdateQuiz : handleCreateQuiz} size="lg" className="min-w-44 shadow-sm">
+                    <Sparkles className="mr-2 h-4 w-4" />
+                    {editingQuiz ? 'Update Quiz' : 'Create Quiz'}
+                  </Button>
+                </div>
               </div>
             </DialogContent>
           </Dialog>
+
+          <Button 
+            size="lg" 
+            variant="outline" 
+            className="shadow-sm"
+            onClick={() => setPdfDialogOpen(true)}
+          >
+            <Upload className="mr-2 h-5 w-5" />
+            Upload PDF
+          </Button>
         </div>
 
         {/* Stats Row */}
@@ -650,8 +1198,8 @@ const Quizzes = () => {
                             {sectionStudentCounts[quiz.section_id] || 0} students
                           </Badge>
                         </div>
-                        {quiz.description && (
-                          <p className="text-sm text-muted-foreground line-clamp-2 mb-3">{quiz.description}</p>
+                        {cleanQuizDescription(quiz.description) && (
+                          <p className="text-sm text-muted-foreground line-clamp-2 mb-3">{cleanQuizDescription(quiz.description)}</p>
                         )}
                         <div className="flex gap-2">
                           <Button 
@@ -985,6 +1533,16 @@ const Quizzes = () => {
              </ScrollArea>
            </DialogContent>
          </Dialog>
+
+        <PDFQuizUpload
+          open={pdfDialogOpen}
+          onOpenChange={setPdfDialogOpen}
+          sections={sections}
+          onSuccess={() => {
+            setPdfDialogOpen(false);
+            fetchData();
+          }}
+        />
       </div>
     </DashboardLayout>
   );

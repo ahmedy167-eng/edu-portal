@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { lazy, Suspense, useState, useEffect } from 'react';
 import { useStudentAuth } from '@/hooks/useStudentAuth';
 import { useStudentApi } from '@/hooks/useStudentApi';
 import { StudentLayout } from '@/components/student/StudentLayout';
@@ -13,8 +13,8 @@ import { toast } from 'sonner';
 import { saveAs } from 'file-saver';
 import { format, differenceInDays } from 'date-fns';
 import { cn } from '@/lib/utils';
-import { RichTextEditor } from '@/components/ui/rich-text-editor';
 import { sanitizeHtml } from '@/lib/sanitize';
+import { loadInlineFeedbackBySubmissionIds } from '@/integrations/firebase/caInlineFeedback';
 
 interface CAProject {
   id: string;
@@ -33,8 +33,51 @@ interface CASubmission {
   stage: string;
   content: string | null;
   feedback: string | null;
+  inline_annotations?: EssayAnnotation[] | null;
   submitted_at: string;
 }
+
+interface EssayAnnotation {
+  id: string;
+  text: string;
+  start: number;
+  end: number;
+  type: string;
+  comment: string;
+}
+
+const annotationTypeMap: Record<string, string> = {
+  Gr: 'Grammar',
+  's/v': 'Subject-Verb Agreement',
+  ten: 'Tense',
+  Prep: 'Preposition',
+  Art: 'Article',
+  Pl: 'Plural',
+  Cp: 'Capitalization',
+  Pun: 'Punctuation',
+  Sp: 'Spelling',
+  Wf: 'Word Form',
+  WO: 'Word Order',
+  'Run-on': 'Run-on sentence',
+  WW: 'Wrong Word',
+};
+
+const parseAnnotationTypes = (value: string) =>
+  value
+    .split('|')
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+const getSubmissionPlainText = (content: string) => {
+  const sanitized = sanitizeHtml(content)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h1|h2|h3|h4|h5|h6)>/gi, '\n');
+
+  const parser = new DOMParser();
+  return (parser.parseFromString(sanitized, 'text/html').body.textContent || '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+};
 
 const stages = [
   { value: 'ideas', label: 'Ideas & Description' },
@@ -43,11 +86,18 @@ const stages = [
   { value: 'final_draft', label: 'Final Draft' },
 ];
 
+const RichTextEditor = lazy(() =>
+  import('@/components/ui/rich-text-editor').then((module) => ({
+    default: module.RichTextEditor,
+  })),
+);
+
 const StudentCAProjects = () => {
   const { student } = useStudentAuth();
   const { getData, performAction } = useStudentApi();
   const [projects, setProjects] = useState<CAProject[]>([]);
   const [submissions, setSubmissions] = useState<Record<string, CASubmission[]>>({});
+  const [inlineAnnotationsBySubmission, setInlineAnnotationsBySubmission] = useState<Record<string, EssayAnnotation[]>>({});
   const [currentContent, setCurrentContent] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -84,22 +134,62 @@ const StudentCAProjects = () => {
       toast.error('Failed to load CA projects');
     } else {
       setProjects(data || []);
-      
-      // Fetch submissions for all projects
-      if (data && data.length > 0 && student) {
-        const { data: submissionsData } = await getData<CASubmission[]>('ca_submissions');
-
-        const submissionsMap: Record<string, CASubmission[]> = {};
-        submissionsData?.forEach(sub => {
-          if (!submissionsMap[sub.project_id]) {
-            submissionsMap[sub.project_id] = [];
-          }
-          submissionsMap[sub.project_id].push(sub);
-        });
-        setSubmissions(submissionsMap);
-      }
     }
+
     setLoading(false);
+
+    void (async () => {
+      const { data: submissionsData, error: submissionsError } = await getData<CASubmission[]>('ca_submissions');
+
+      if (submissionsError) {
+        toast.error('Failed to load submissions');
+        return;
+      }
+
+      const submissionsMap: Record<string, CASubmission[]> = {};
+      (submissionsData || []).forEach((sub) => {
+        if (!submissionsMap[sub.project_id]) {
+          submissionsMap[sub.project_id] = [];
+        }
+        submissionsMap[sub.project_id].push(sub);
+      });
+      setSubmissions(submissionsMap);
+
+      const submissionIds = (submissionsData || []).map((submission) => submission.id);
+      if (submissionIds.length === 0) {
+        setInlineAnnotationsBySubmission({});
+      } else {
+        void loadInlineFeedbackBySubmissionIds(submissionIds)
+          .then((firebaseAnnotations) => {
+            setInlineAnnotationsBySubmission(
+              Object.fromEntries(
+                (submissionsData || []).map((submission) => {
+                  const supabaseAnnotations = Array.isArray(submission.inline_annotations)
+                    ? submission.inline_annotations
+                    : [];
+                  const firebaseSubmissionAnnotations = firebaseAnnotations[submission.id];
+                  const annotations =
+                    Array.isArray(firebaseSubmissionAnnotations) && firebaseSubmissionAnnotations.length > 0
+                      ? firebaseSubmissionAnnotations
+                      : supabaseAnnotations;
+                  return [submission.id, annotations] as const;
+                }),
+              ),
+            );
+          })
+          .catch((error) => {
+            console.error('Failed to load inline feedback:', error);
+            setInlineAnnotationsBySubmission(
+              Object.fromEntries(
+                (submissionsData || []).map((submission) => [
+                  submission.id,
+                  Array.isArray(submission.inline_annotations) ? submission.inline_annotations : [],
+                ]),
+              ),
+            );
+          });
+      }
+    })();
   };
 
   const handleViewPDF = (pdfUrl: string) => {
@@ -207,15 +297,86 @@ const StudentCAProjects = () => {
     }
   };
 
-  if (loading) {
+  const renderStudentInlineFeedback = (submission: CASubmission) => {
+    const content = submission.content ? getSubmissionPlainText(submission.content) : '';
+    const annotations = [...(inlineAnnotationsBySubmission[submission.id] || [])].sort((a, b) => a.start - b.start);
+    const segments: Array<{ key: string; text: string; annotation?: EssayAnnotation }> = [];
+    let cursor = 0;
+
+    annotations.forEach((annotation) => {
+      if (cursor < annotation.start) {
+        segments.push({
+          key: `${annotation.id}-before`,
+          text: content.slice(cursor, annotation.start),
+        });
+      }
+
+      segments.push({
+        key: annotation.id,
+        text: content.slice(annotation.start, annotation.end),
+        annotation,
+      });
+
+      cursor = annotation.end;
+    });
+
+    if (cursor < content.length) {
+      segments.push({
+        key: 'tail',
+        text: content.slice(cursor),
+      });
+    }
+
     return (
-      <StudentLayout>
-        <div className="flex items-center justify-center h-64">
-          <Loader2 className="h-8 w-8 animate-spin text-primary" />
+      <div className="rounded-lg border bg-muted/40 p-4">
+        <div className="mb-3 flex items-center gap-2">
+          <MessageSquare className="h-4 w-4 text-primary" />
+          <span className="font-medium text-sm">Inline Corrections</span>
         </div>
-      </StudentLayout>
+        <div className="whitespace-pre-wrap break-words text-sm leading-7">
+          {segments.map((segment) =>
+            segment.annotation ? (
+              <span key={segment.key} className="rounded bg-amber-200/80 px-0.5">
+                {segment.text}
+                <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-primary/20 bg-background px-2 py-0.5 align-middle text-[10px] font-medium text-primary shadow-sm">
+                  [{parseAnnotationTypes(segment.annotation.type).join(', ')}] {segment.annotation.comment}
+                </span>
+              </span>
+            ) : (
+              <span key={segment.key}>{segment.text}</span>
+            ),
+          )}
+        </div>
+        <div className="mt-4 space-y-2">
+          {annotations.map((annotation) => (
+            <div key={annotation.id} className="rounded-md border bg-background p-2 text-sm">
+              <span className="font-medium">[{parseAnnotationTypes(annotation.type).join(', ')}]</span>{' '}
+              <span>{annotation.comment}</span>
+              <div className="mt-1 text-xs text-muted-foreground">
+                {parseAnnotationTypes(annotation.type)
+                  .map((type) => `${type}: ${annotationTypeMap[type]}`)
+                  .join(' | ')}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
     );
-  }
+  };
+
+  const getProjectFeedbackItems = (projectId: string) => {
+    return (submissions[projectId] || []).flatMap((submission) => {
+      const annotations = inlineAnnotationsBySubmission[submission.id] || [];
+
+      return annotations.map((annotation) => ({
+        id: `${submission.id}-${annotation.id}`,
+        stageLabel: stages.find((stage) => stage.value === submission.stage)?.label || submission.stage,
+        type: annotation.type,
+        comment: annotation.comment,
+        text: annotation.text,
+      }));
+    });
+  };
 
   return (
     <StudentLayout>
@@ -225,7 +386,18 @@ const StudentCAProjects = () => {
           <p className="text-muted-foreground">View project requirements and submit your work</p>
         </div>
 
-        {projects.length === 0 ? (
+        {loading && (
+          <Card className="mb-6">
+            <CardContent className="flex items-center justify-center py-12">
+              <div className="flex items-center gap-3 text-muted-foreground">
+                <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                <span>Loading CA projects...</span>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {!loading && projects.length === 0 ? (
           <Card>
             <CardContent className="flex flex-col items-center justify-center py-12">
               <FolderOpen className="h-12 w-12 text-muted-foreground mb-4" />
@@ -233,7 +405,7 @@ const StudentCAProjects = () => {
               <p className="text-sm text-muted-foreground">Your teacher will add projects here</p>
             </CardContent>
           </Card>
-        ) : (
+        ) : projects.length > 0 ? (
           <div className="space-y-6">
             {projects.map((project) => (
               <Card key={project.id}>
@@ -270,17 +442,45 @@ const StudentCAProjects = () => {
                   </div>
                 </CardHeader>
                 <CardContent>
+                  {getProjectFeedbackItems(project.id).length > 0 && (
+                    <div className="mb-5 rounded-2xl border border-sky-200 bg-sky-50/70 p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <p className="text-sm font-semibold text-sky-950">Teacher feedback available</p>
+                          <p className="text-xs text-sky-900/80">
+                            Review the abbreviations and comments below, then revise the matching draft.
+                          </p>
+                        </div>
+                        <Badge className="rounded-full bg-sky-600 text-white hover:bg-sky-600">
+                          {getProjectFeedbackItems(project.id).length} note{getProjectFeedbackItems(project.id).length === 1 ? '' : 's'}
+                        </Badge>
+                      </div>
+                      <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                        {getProjectFeedbackItems(project.id).slice(0, 4).map((item) => (
+                          <div key={item.id} className="rounded-xl border border-sky-100 bg-white/90 p-3 text-sm shadow-sm">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-sky-950">[{item.type}]</span>
+                              <span className="text-xs text-sky-700">{item.stageLabel}</span>
+                            </div>
+                            <p className="mt-1 text-sky-950">{item.comment}</p>
+                            <p className="mt-1 text-xs text-sky-700">Marked text: {item.text}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <Tabs defaultValue="ideas" className="w-full">
                     <TabsList className="grid w-full grid-cols-4 h-auto p-1.5 gap-1">
                       {stages.map((stage) => {
                         const submission = getStageSubmission(project.id, stage.value);
                         
                         return (
-                          <TabsTrigger 
-                            key={stage.value} 
-                            value={stage.value} 
-                            className="flex items-center gap-1.5 px-3 py-2.5"
-                          >
+                      <TabsTrigger 
+                          key={stage.value} 
+                          value={stage.value} 
+                          className="flex items-center gap-1.5 px-3 py-2.5"
+                        >
                             <span className="text-xs sm:text-sm font-medium">{stage.label.split(' ')[0]}</span>
                             {submission && (
                               <CheckCircle className="h-3.5 w-3.5 text-green-500 shrink-0" />
@@ -292,6 +492,7 @@ const StudentCAProjects = () => {
 
                     {stages.map((stage) => {
                       const submission = getStageSubmission(project.id, stage.value);
+                      const inlineAnnotations = submission ? (inlineAnnotationsBySubmission[submission.id] || []) : [];
                       const deadline = getStageDeadline(project, stage.value);
                       const deadlineStatus = getDeadlineStatus(deadline);
                       
@@ -310,15 +511,49 @@ const StudentCAProjects = () => {
                               </span>
                             </div>
                           )}
+
+                          {submission && inlineAnnotations.length > 0 && (
+                            <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+                              <div className="flex items-center gap-2 font-medium">
+                                <CheckCircle className="h-4 w-4" />
+                                Revise this submission
+                              </div>
+                              <p className="mt-1 text-amber-900/80">
+                                Your teacher left {inlineAnnotations.length} inline note{inlineAnnotations.length === 1 ? '' : 's'}.
+                                Review the marked text and update your draft below.
+                              </p>
+                            </div>
+                          )}
                           
                           <div className="space-y-2">
                             <Label>{stage.label}</Label>
-                            <RichTextEditor
-                              value={currentContent[stage.value] ?? submission?.content ?? ''}
-                              onChange={(value) => setCurrentContent(prev => ({ ...prev, [stage.value]: value }))}
-                              placeholder={`Enter your ${stage.label.toLowerCase()} here...`}
-                            />
+                            <Suspense
+                              fallback={
+                                <div className="rounded-lg border bg-background">
+                                  <div className="flex flex-wrap gap-1 border-b bg-muted/30 p-2">
+                                    <div className="h-8 w-8 rounded bg-muted" />
+                                    <div className="h-8 w-8 rounded bg-muted" />
+                                    <div className="h-8 w-8 rounded bg-muted" />
+                                  </div>
+                                  <div className="min-h-[150px] animate-pulse p-4">
+                                    <div className="h-4 w-3/4 rounded bg-muted" />
+                                    <div className="mt-3 h-4 w-full rounded bg-muted" />
+                                    <div className="mt-3 h-4 w-5/6 rounded bg-muted" />
+                                  </div>
+                                </div>
+                              }
+                            >
+                              <RichTextEditor
+                                value={currentContent[stage.value] ?? submission?.content ?? ''}
+                                onChange={(value) => setCurrentContent(prev => ({ ...prev, [stage.value]: value }))}
+                                placeholder={`Enter your ${stage.label.toLowerCase()} here...`}
+                              />
+                            </Suspense>
                           </div>
+
+                          {submission && inlineAnnotations.length > 0 && (
+                            renderStudentInlineFeedback(submission)
+                          )}
 
                           {submission?.feedback && (
                             <div className="bg-muted/50 p-4 rounded-lg">
@@ -359,7 +594,7 @@ const StudentCAProjects = () => {
               </Card>
             ))}
           </div>
-        )}
+        ) : null}
 
         {/* Success Dialog */}
         <Dialog open={successDialogOpen} onOpenChange={setSuccessDialogOpen}>

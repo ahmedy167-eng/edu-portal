@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect, ReactNode, useCallback } from 'react';
 import { useStudentApi } from './useStudentApi';
 import { toast } from 'sonner';
+import { logLogout } from '@/lib/auditLogger';
 
 interface Student {
   id: string;
@@ -82,10 +83,13 @@ export function StudentAuthProvider({ children }: { children: ReactNode }) {
   }, [login]);
 
   const signOut = useCallback(async () => {
+    if (student) {
+      await logLogout(student.id, student.student_id);
+    }
     await logout();
     setStudent(null);
     setSessionId(null);
-  }, [logout]);
+  }, [logout, student]);
 
   return (
     <StudentAuthContext.Provider value={{ student, loading, sessionId, signIn, signOut }}>
